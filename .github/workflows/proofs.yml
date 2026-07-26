@@ -135,7 +135,10 @@ jobs:
       - name: Provers EasyCrypt will use
         run: |
           eval $(opam env)
-          easycrypt config | tee /tmp/ecconfig
+          # `easycrypt config` writes to STDERR, so the pipe needs 2>&1 —
+          # without it tee captures nothing and the check fails on an empty file
+          # while the log still shows the provers. That is what happened.
+          easycrypt config 2>&1 | tee /tmp/ecconfig
           grep -qE '^known provers: *[^ ]' /tmp/ecconfig || {
             echo "::error::EasyCrypt reports no configured prover — the gate would be vacuous"
             exit 1
