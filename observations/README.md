@@ -28,23 +28,23 @@ envelope on the server side, and no field below was elided.
 ```json
 {
   "seq": 1,
-  "received_at": 1785009488,
+  "received_at": 1785065580,
   "version": 4,
-  "envelope_id": "0272f04e8793fe24aa97861ea92f6091",
-  "to": "5d85167a1a48bcf645103cc82c295eb4fa0cd8f7c54581c52fd50f20666c5616",
+  "envelope_id": "b0a038a13e4d90963b9140e1d562c575",
+  "to": "6c59f5bdb39f85ac5ad0ce6cefb2eacc56e5c8c6448f29d6ab57842d95e43edb",
   "wake_class": "Alert",
-  "created_at": 1785009488,
+  "created_at": 1785065580,
   "ttl_secs": 60,
   "cert_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
-  "token": {
+  "rate_limit_token": {
     "scheme": 2,
     "key_id": "0101010101010101",
-    "nonce": "47c1d3e40c747e27baa4274fbd083133b6667a0c94a5e37e963221ef268c0cc3",
-    "token": "3844e61f08d98e1cd8de0e7f02fe66856620b6192e71712f8672af5b9e671ac4"
+    "nonce": "70588dc13594ca8cb66b7b6a4814e8f7774b1c22259b3111e8dc48ce1f4a7e92",
+    "token": "e0a1d680dfbba9da7377bec5592ed108e0c9a6994880a9f0f920ecf146124f7b"
   },
   "sealed_payload": {
     "len": 3694,
-    "sha256": "e3238be30f9161349800fab86a8ad4a02e390f0e920f16b60c581600fba617b9"
+    "sha256": "029462931fb1b9e149f37aaa4c4561fa79caa11378435657d65eb979cabab7cf"
   }
 }
 ```
@@ -97,21 +97,42 @@ The recorder is off unless `PIXIE_OBSERVE_PATH` is set, and a relay
 running with it on is keeping exactly the metadata log this project
 exists to avoid. It is a publication tool.
 
-## Reproducing it
+## What you can check here
 
-```bash
-make dev-infra
-PIXIE_OBSERVE_PATH=/tmp/cap.jsonl \
-  cargo test -p relay-svc --test ws_intake -- --include-ignored capture
-python3 open/bin/render_observation.py /tmp/cap.jsonl
-```
+The capture cannot be regenerated from this repository: the recorder and
+the test harness that drives it live in the private one. That is a real
+limit and it is why this artifact complements the proofs rather than
+standing in for them.
 
-## Licence
+What it can be checked *against* is published, and that is the useful
+audit:
 
-This capture is **CC0-1.0** — public domain, no attribution required.
-JSONL carries no comment syntax, so this section is the marking.
+- **Field set.** Every key in `capture.jsonl` should correspond to a field
+  the `Envelope` in [`../spec/envelope.cddl`](../spec/envelope.cddl)
+  defines as relay-visible. A key here that the schema does not have, or
+  a relay-visible field in the schema that never appears here, is a
+  discrepancy worth reporting.
+- **The absent fields.** There is no `from`, and no message kind. Confirm
+  from the schema that the wire has carried neither since v2 and v3
+  respectively — the record is not a filtered view of something richer.
+- **Wake classes.** Every `wake_class` value should be one of the six the
+  schema enumerates. Six is the whole vocabulary; a seventh would mean the
+  relay distinguishes more than the specification admits.
+- **The sealed payload.** Only a length and a SHA-256 appear. The
+  ciphertext itself is deliberately not recorded, so that a capture never
+  becomes a decryption target if a sealing key were later compromised.
 
-The script is `capture_relay_eye_view_of_a_conversation`; the recorder is
-`relay-svc/src/observe.rs`. Both are in the private repository — which is
-itself a limit of this artifact, and the reason it complements the proofs
-rather than replacing them.
+A disagreement between this file and the specification is a bug in one of
+them, and worth a report either way — see
+[SECURITY.md](../SECURITY.md).
+
+## How it was produced
+
+A recorder in the relay serialises the envelope struct the admission
+pipeline holds, and nothing else, for every envelope it accepts. It is
+compiled in but inert unless an environment variable points it at a file:
+a relay running with it enabled is keeping precisely the metadata log this
+project exists to avoid, so it is a publication tool and not a
+deployment option. An integration test then drives the exchange above
+through the real WebSocket intake path against live infrastructure.
+
