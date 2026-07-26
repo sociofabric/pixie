@@ -1,158 +1,137 @@
-# Pixie — protocol, proofs, and evidence
+# Pixie Protocol
 
 [![proofs](https://github.com/sociofabric/pixie/actions/workflows/proofs.yml/badge.svg)](https://github.com/sociofabric/pixie/actions/workflows/proofs.yml)
 [![vectors](https://github.com/sociofabric/pixie/actions/workflows/vectors.yml/badge.svg)](https://github.com/sociofabric/pixie/actions/workflows/vectors.yml)
 
-Pixie is a private, on-device AI companion for staying close to the people who
-matter. It makes strong claims about what a server can learn from you. This
-repository is where those claims are written down precisely enough to be wrong.
+This repository contains the wire protocol specification for Pixie, the
+machine-checked proofs of its security properties, and the cross-language test
+vectors both are validated against. Pixie is a private, on-device AI companion
+for personal relationships, published by Sociofabric.
 
-Everything Pixie says in public is a statement about **what leaves your device
-and what a relay can infer from it**. That is a property of a wire format and
-some cryptography — not of an app — so it can be published and checked without
-publishing the product. That is what this is.
+The protocol's security claims concern what leaves a user's device and what a
+relay can infer from it. Those are properties of a wire format and its
+cryptography rather than of an application, so they are specified and verified
+here independently of the client and server implementations.
 
-## Start here
+## Contents
 
-**If you have five minutes** — read [observations/](observations/). It is a
-recording of one conversation as the relay experienced it, printed next to what
-the two people were actually doing. No cryptography required to read it.
+| path | contents |
+|---|---|
+| [`spec/`](spec/) | the normative protocol: CBOR schema and specification documents |
+| [`proofs/`](proofs/) | ProVerif, CryptoVerif, EasyCrypt and EasyPQC developments |
+| [`vectors/`](vectors/) | cross-language known-answer tests |
+| [`observations/`](observations/) | a recorded relay-side view of one session |
 
-**If you want the claim stated precisely** —
-[spec/envelope.cddl](spec/envelope.cddl) is the authoritative wire format, and
-[spec/sender-unlinkability.md](spec/sender-unlinkability.md) says what the relay
-can and cannot correlate.
+### Specification
 
-**If you want it proved** — [proofs/](proofs/), and the badge above.
+[`spec/envelope.cddl`](spec/envelope.cddl) is normative for the wire format;
+where a prose document disagrees with it, the schema governs. The accompanying
+documents specify the deniable post-quantum handshake, the sender certificate,
+the anonymous rate-limit token, key transparency, and contact discovery.
+[`spec/README.md`](spec/README.md) is the index and carries the version history.
 
-**If you think we are wrong** — [SECURITY.md](SECURITY.md). A break in the
-proofs is the most interesting mail we can receive.
+### Proofs
 
-## What is here
+Three tiers, each verifying different properties under different assumptions:
 
-### `spec/` — the normative protocol
-
-`envelope.cddl` is the authority; where prose disagrees with it, the CDDL wins.
-Alongside it: the [deniable post-quantum handshake](spec/deniable-handshake.md)
-that opens a conversation, the [sender certificate](spec/sender-cert.md) that
-authenticates without identifying, the [rate-limit token](spec/rate-limit-token.md)
-that lets a relay throttle a user it cannot name,
-[key transparency](spec/key-transparency.md) that makes key substitution
-victim-detectable, and [contact discovery](spec/phone-discovery-pq.md) that
-answers "which of my friends are here" without an address-book upload.
-
-### `proofs/` — machine-checked, in three tiers
-
-| tier | tool | what it establishes |
+| tier | tool | properties |
 |---|---|---|
-| symbolic | ProVerif | Dolev–Yao secrecy, injective agreement, and observational equivalence for the handshake, the sealed-sender envelope, header privacy, and key transparency |
-| computational | CryptoVerif, EasyCrypt | game-based session-key secrecy and injective mutual authentication, reduced to standard assumptions |
-| quantum | EasyPQC | the load-bearing reduction hops re-proved in pqRHL against a quantum (QPT) adversary, rather than lifted by hand |
+| symbolic | ProVerif | Dolev–Yao secrecy, injective agreement, observational equivalence |
+| computational | CryptoVerif, EasyCrypt | session-key secrecy and mutual authentication, reduced to standard assumptions |
+| quantum | EasyPQC | the load-bearing reduction steps re-proved in pqRHL against a quantum adversary |
 
-One of those is worth pointing at directly.
+Two gating disciplines apply. The ProVerif and CryptoVerif models are checked by
+diffing every query's verdict against a pinned expectation in
+[`proofs/expected/`](proofs/expected/), so both a security regression and a
+vacuity regression fail the build — the latter being a reachability probe that
+starts succeeding, which indicates the model has stopped proving anything. The
+EasyCrypt and EasyPQC developments require no pinned verdicts, as both engines
+exit non-zero on any open goal.
+
 [`proofs/ec-pq/voprf_round2_exact.ec`](proofs/ec-pq/voprf_round2_exact.ec)
-closes the discovery OPRF's round-2 "chosen threshold" probe — a server picking
-a rounding threshold to turn a client's output into a comparison on a secret
-byte, binary-searchable across sessions. The adaptive form of that attack is now
-a **theorem** (`no_threshold_leak`): against any accepting server, two witnesses
-satisfying the round-2 clause produce outputs differing by a constant that does
-not depend on the client's share, so the probe transmits zero bits. Sixteen
-lemmas, zero `admit`, zero `axiom`.
+establishes that the discovery OPRF's round-2 rounding table cannot be used as a
+threshold oracle on a client's secret input: for any two witnesses satisfying the
+round-2 clause, the resulting client outputs differ by a constant independent of
+the client's share. Its header documents the residual the theorem does not
+cover.
 
-The same file states what it does *not* close, in its own header rather than
-ours: a **non-adaptive** residual remains, where a server commits in round 1 —
-blind to the client's byte — to a table built from a different threshold. That
-one still rests on the canary belt and the oblivious lookup, not on a proof. It
-is written down there because a development that hides its own boundary is worth
-less than one that marks it.
+### Vectors
 
-Two different gating disciplines, because the tools fail differently.
+Known-answer tests for the handshake, the X-Wing discovery box, key
+transparency, hybrid ML-DSA signatures, and the OPRF key set, with envelope
+round-trip vectors under [`spec/test-vectors/`](spec/test-vectors/). The key-set
+vector is normative for an encoding that clients validate before minting: a
+divergence between implementations causes a conforming server to be rejected by
+every client, so changes to it are protocol version changes.
 
-The ProVerif and CryptoVerif models are **diff-against-expected, not
-grep-for-success**: every query's verdict is pinned in `proofs/expected/`, so two
-opposite regressions both fail the build — a security property flipping
-true → false, and a reachability probe flipping false → true. The second means
-the model went vacuous and stopped proving anything at all, which is the failure
-mode worth engineering against, and it is invisible to a gate that only greps for
-success.
+### Observations
 
-The EasyCrypt and EasyPQC developments need no pinned verdicts: both engines exit
-non-zero on any open goal, so "typechecks and closes every lemma" is already a
-real gate. Zero `admit`, zero `axiom` outside the explicitly abstract modules.
+[`observations/`](observations/) records what the relay received during one
+session, printed alongside the conversation that produced it.
 
-### `vectors/` — known-answer tests
-
-Cross-language KATs for the handshake, the X-Wing discovery box, key
-transparency, hybrid ML-DSA signatures, and the OPRF key set, plus envelope
-round-trip vectors under `spec/test-vectors/`.
-
-The key-set vector is load-bearing in a way the others are not: a client fails
-closed when its recomputed digest disagrees with the one committed to the
-transparency log, so a drift between two implementations of that encoding makes
-an *honest* server fail every client. Treat a change to it as a version bump, not
-a vector update.
-
-### `observations/` — what the relay actually received
-
-A recording from the live relay, rendered beside the conversation that produced
-it. The only artifact here that needs no cryptography to evaluate.
-
-## What is not here, and why
-
-The iOS app, the relay, the Rust crates, and the agent runtime are not open
-source. They are the product.
-
-We are not going to pretend that costs you nothing, so here is the exact shape
-of it:
-
-- **You cannot run our code against these vectors.** That is not what they are
-  for. They exist so someone who doubts a claim can implement the spec
-  independently and check they get the same bytes — the way RFC vectors work.
-  A disagreement is a bug report, and an interesting one.
-- **The capture proves what our relay code does with a message, not that the
-  binary serving you is that code.** Nothing here closes that gap. Only attested
-  execution does, and it is not in place yet. When it is, the attestation
-  material will be published here beside everything else.
-- **The proofs bound what the protocol reveals, not what an operator retains.**
-  Timing, sizes, and IP addresses are outside every symbolic model, and the
-  models say so in their own headers rather than in a footnote.
-
-## Checking it yourself
+## Verifying
 
 ```bash
 # symbolic + computational gate  (ProVerif 2.05, CryptoVerif 2.12, via opam)
 make -C proofs all
 
-# EasyCrypt developments  (heavier toolchain; see proofs/ec/README.md)
+# EasyCrypt developments  (see proofs/ec/README.md)
 make -C proofs ec
 
-# quantum, pqRHL  (needs the EasyPQC engine; recipe in proofs/ec-pq/README.md)
+# quantum, pqRHL  (requires the EasyPQC engine; see proofs/ec-pq/README.md)
 make -C proofs ec-pq EASYPQC=/path/to/ec.exe
 
 # vector integrity
 sha256sum -c vectors/CHECKSUMS.txt
 ```
 
-CI runs the first two on every push, so the badge covers 58 of the 68
-developments. The `ec-pq` tier needs an engine built from a non-mainline
-EasyCrypt branch, which CI cannot reproduce; it is verified locally and run
-manually. A badge should never imply more than it checked.
+Continuous integration runs the first two on every push and weekly, covering 58
+of the 68 developments. The `ec-pq` tier requires an engine built from a
+non-mainline EasyCrypt branch, which CI does not reproduce; those developments
+are verified locally.
 
-## This repository is a mirror
+## Scope
 
-It is generated from a private monorepo, so **pull requests cannot be merged
-here** — please open an issue instead, including for typos and spec bugs. Fixes
-are applied upstream and appear on the next sync. Commits read `sync from
-<sha>`; that sha refers to the private history and is there for traceability,
-not for you to resolve.
+The Pixie client, relay, implementation crates, and agent runtime are not
+published. Three consequences are worth stating explicitly:
 
-## Licence
+- The test vectors cannot be run against the reference implementation. They are
+  provided so that an independent implementation of the specification can be
+  checked for byte-level agreement.
+- The recording in `observations/` demonstrates the behaviour of the relay
+  implementation, not that any deployed binary corresponds to it. Establishing
+  that requires attested execution, which is not currently in place.
+- The proofs bound what the protocol reveals. Timing, message sizes, and
+  network-level metadata are outside every model here, and each model states its
+  own scope in its header.
 
-[Apache-2.0](LICENSE), except `vectors/` and `observations/`, which are
-[CC0-1.0](LICENSE-CC0-1.0.txt) — data is only useful if you can paste it into
-your own test suite without a licensing conversation. Files that can carry an
-SPDX identifier do. Full reasoning in [LICENSING.md](LICENSING.md).
+## Contributing
 
----
+This repository is generated from a private monorepo, so pull requests cannot be
+merged here. Please open an issue instead, including for specification errors
+and typographic corrections; fixes are applied upstream and appear on the next
+synchronisation. Commit messages of the form `sync from <sha>` reference the
+private history.
 
-Pixie is built by Sociofabric.
+## Security
+
+Vulnerability reports go through
+[GitHub private vulnerability reporting](https://github.com/sociofabric/pixie/security/advisories/new).
+See [SECURITY.md](SECURITY.md) for scope and expectations. Reports concerning
+the proofs — an unsound model, or one that does not establish what it claims —
+are in scope and particularly welcome.
+
+## Cryptography notice
+
+This distribution includes and describes cryptographic constructions. The
+country in which you reside may have restrictions on the import, possession,
+use, and re-export of cryptographic software. Before using this material, check
+your country's laws, regulations, and policies. See
+<https://www.wassenaar.org/> for more information.
+
+## License
+
+[Apache-2.0](LICENSE), except [`vectors/`](vectors/) and
+[`observations/`](observations/), which are
+[CC0-1.0](LICENSE-CC0-1.0.txt). Files that can carry an SPDX identifier do. See
+[LICENSING.md](LICENSING.md) for the rationale.
