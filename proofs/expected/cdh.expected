@@ -1,0 +1,8 @@
+RESULT inj-event(CallerAccept(dkb,v,h)) && event(HonestCallee(dkb)) ==> inj-event(CalleeRan(dkb,v,h)) is true.
+RESULT inj-event(CalleeAccept(dka,v,h)) && event(HonestCaller(dka)) ==> inj-event(CallerRan(dka,v,h)) is true.
+RESULT event(CallerAccept(dkb,v,h)) ==> v = cdh_v1 is true.
+RESULT event(CalleeAccept(dka,v,h)) ==> v = cdh_v1 is true.
+RESULT not attacker_p1(fsSecret[]) is true.
+RESULT not event(CallerAccept(dkb,v,h)) is false.
+RESULT not event(CalleeAccept(dka,v,h)) is false.
+RESULT not event(FSDone) is false.

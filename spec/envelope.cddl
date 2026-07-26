@@ -1,0 +1,621 @@
+; Pixie inter-agent protocol — v2 sealed-sender envelope and payloads.
+; CDDL (RFC 8610). Authoritative wire-format spec.
+;
+; Phase 2 introduces sealed-sender: the relay no longer learns who sent any
+; envelope. The outer envelope carries `to`, a server-issued cert identifier,
+; and an anonymous redeemable rate-limit token. The sender's identity lives
+; inside the libsignal-sealed payload as a credential-svc-signed SenderCert,
+; visible only to the recipient after libsignal decrypt.
+;
+; The Phase-1 v1 envelope (which carried a cleartext `from` and a sender
+; Ed25519 signature over the header) is REPLACED, not extended. Relays
+; running Phase 2 reject v1 envelopes.
+;
+; Layering:
+;   [ Envelope ] -- relay-visible -- routed via `to` + admission-gated via
+;                                    `rate_limit_token` + `cert_id`
+;   [ SealedPayload ] -- libsignal ciphertext, opaque to relay
+;       [ InnerPayload ] -- recipient-only; carries SenderCert + signature
+;                           + the CBOR-encoded Payload
+
+Envelope = {
+  version: uint                  ; protocol version. v2 = sealed sender; v3 = header encryption; v4 = channel-MAC sender auth
+  envelope_id: bytes .size 16    ; random 128-bit id, referenced by Ack
+  to: PublicKey                  ; 32-byte ROUTING address. Under Option C (per-pair rotating
+                                 ; subjects) this is `PairSubject.sendSubject(channelKey, devicePubkey)`
+                                 ; — an opaque value rotating hourly, NOT the recipient's pubkey.
+                                 ; It falls back to the recipient's libsignal identity public key
+                                 ; only when no routing subject is supplied. The inner MAC covers
+                                 ; whichever value is used, so the recipient authenticates it either way.
+  wake_class: WakeClass          ; v3 HEADER ENCRYPTION: the COARSE relay-visible routing class ONLY.
+                                 ; The precise kind (`TypeTag`) is hidden inside the sealed inner payload;
+                                 ; the relay no longer learns reaction-vs-post-vs-huddle-vs-group-event etc.
+  created_at: uint               ; sender's unix seconds at envelope creation
+  ttl_secs: uint                 ; envelope is dropped when now > created_at + ttl_secs
+  cert_id: bytes .size 16        ; SenderCert.cert_id; relay checks against CRL
+  rate_limit_token: BlindSigToken ; single-use, blind-signed; relay verifies + redeems
+  sealed_payload: bytes          ; libsignal ciphertext; plaintext is CBOR(InnerPayload)
+}
+
+PublicKey = bytes .size 32
+Ed25519Sig = bytes .size 64
+
+; Every phase after the Phase-2 freeze adds new inner payload types, not a
+; new envelope shape — all 27 kinds ride the same sealed-sender envelope. As of
+; v3 (header encryption) the relay's view is EVEN coarser: it sees `to`, the
+; 6-value `wake_class` (NOT the precise kind), `cert_id`, the token, and timing.
+; The precise `TypeTag` is carried only inside the sealed inner payload's `type`.
+; `WakeClass` is the fixed projection of `TypeTag` below (`wake_class` in the
+; wire; see `TypeTag::wake_class`):
+;   call_offer→"voip"  message→"alert"  sync_request→"sync"  ack→"ack"
+;   call_answer/ice_candidate/call_end→"call_tail"  everything else→"silent"
+WakeClass = "voip" / "alert" / "sync" / "ack" / "call_tail" / "silent"
+
+;   Phase 2 (freeze): post / ack / consent_update
+;   Phase 3:          human-to-human channel — message, WebRTC calling
+;                     (call_offer / call_answer / ice_candidate / call_end),
+;                     group_event, number_change
+;   Phase 4:          Personal Feed engagement — reaction, post_reaction
+;                     (comments reuse `message`, reshares reuse `post`/`message`)
+;   Phase 5+:         agent huddles (huddle_consent … huddle_leave) and
+;                     cross-device P2P snapshot sync (sync_request / sync_offer
+;                     / sync_ack)
+;   Phase 5/6 (live multi-device, §13): device_list, sync_delta, and the
+;                     mid-huddle driver-failover trio (huddle_takeover_request
+;                     / huddle_state_snapshot / huddle_presence_probe)
+TypeTag = "post" / "ack" / "consent_update"
+        / "message"
+        / "call_offer" / "call_answer" / "ice_candidate" / "call_end"
+        / "group_event"
+        / "number_change"
+        / "reaction" / "post_reaction"
+        / "huddle_consent" / "huddle_mic_bid" / "huddle_mic_granted"
+        / "huddle_mic_ready" / "huddle_message" / "huddle_mic_done"
+        / "huddle_leave"
+        / "sync_request" / "sync_offer" / "sync_ack"
+        / "device_list" / "sync_delta"
+        / "huddle_takeover_request" / "huddle_state_snapshot"
+        / "huddle_presence_probe"
+
+; --- BlindSigToken ---------------------------------------------------------
+; A single-use, unlinkable redeemable token. The exact construction is
+; pinned in rate-limit-token.md and may evolve; the wire envelope treats
+; it as opaque bytes so we can swap primitives without bumping `version`.
+
+BlindSigToken = {
+  scheme: uint                   ; token-scheme tag. 2 = lattice VOPRF (see rate-limit-token.md).
+                                 ; 1 (ristretto255 VOPRF) is RETIRED — relay rejects it.
+  bytes: bytes                   ; scheme-specific encoding. Relay redeems via credential-svc's
+                                 ; published issuer key; nonce extracted from `bytes` is the
+                                 ; double-spend key in Redis.
+}
+
+; --- Relay validation order (informative; not on the wire) -----------------
+; On accept, relay-svc verifies in order:
+;   1. `version == 4`
+;   2. `now <= created_at + ttl_secs`
+;   3. `rate_limit_token`: scheme-specific verification + Redis nonce double-spend
+;   4. `cert_id`: Redis CRL projection lookup; reject if present
+;   5. `to`: directory lookup → NATS publish for fanout
+;
+; The relay does NOT learn who sent the envelope. It learns only that
+; "some entitled user, holder of cert_id (which is not currently revoked),
+; spent a valid token to send to recipient `to`."
+
+; --- Inner payload (recipient-only, post-libsignal-decrypt) ----------------
+; `sealed_payload` is libsignal output (SignalMessage / PreKeySignalMessage).
+; Its plaintext is CBOR(InnerPayload).
+
+InnerPayload = {
+  sender_cert: SenderCert        ; credential-svc-issued binding of sender_pubkey → user_id_hash
+  sender_mac: bytes .size 32     ; HMAC-SHA256 under the pairwise channel key; see below (v4)
+  payload: Payload               ; the actual message content
+}
+
+; SenderCert: see sender-cert.md for full spec. Credential-svc issues these
+; against an authenticated bearer + active entitlement check.
+
+SenderCert = {
+  cert_id: bytes .size 16        ; identifies this cert across CRL + recipient block records
+  sender_pubkey: PublicKey       ; sender's libsignal identity pubkey
+  user_id_hash: bytes .size 32   ; H(user_id || cert_salt); stable per-user, never reveals user_id
+  issued_at: uint                ; unix seconds
+  expires_at: uint               ; unix seconds; recipient rejects if now > expires_at
+  credential_svc_sig: Ed25519Sig ; credential-svc's signature over the cert preimage; see below
+}
+
+; --- SenderCert signature scope (signed by credential-svc) -----------------
+;
+;   "pixie:sender-cert:v1"          (24 bytes, ASCII; domain-separation tag)
+;   || cert_id                          (16 bytes)
+;   || sender_pubkey                    (32 bytes)
+;   || user_id_hash                     (32 bytes)
+;   || issued_at                        (u64 big-endian, 8 bytes)
+;   || expires_at                       (u64 big-endian, 8 bytes)
+;
+; Verified by the recipient against credential-svc's well-known signing key
+; (distributed out-of-band via the iOS app build + pinned).
+
+; --- Inner-payload MAC scope (v4, PQ W1.1 — MACed by sender) ---------------
+; Binds the inner identity to THIS outer envelope AND proves the sender is
+; the peer the cert claims. Without the binding, a replay attacker could
+; lift a valid SenderCert from one envelope and staple it onto a different
+; envelope they crafted; without the channel proof, a peer holding someone
+; else's cert could staple it onto their own session traffic. The v4 MAC
+; replaces the v2/v3 Ed25519 `sender_signature`: envelope sender auth is a
+; REAL-TIME property, and a long-lived signature is a durable transferable
+; who-said-what proof that damages everlasting deniability (ePrint
+; 2025/1090). HMAC under an X-Wing-derived pairwise key is simultaneously
+; PQ-unforgeable, deniable (either peer could forge), and half the size.
+;
+;   "pixie:envelope-mac:v4"         (25 bytes, ASCII; domain-separation tag)
+;   || version                          (1 byte)                 ; v4 = channel-MAC auth
+;   || envelope_id                      (16 bytes)
+;   || to                               (32 bytes)
+;   || wake_class_len                   (1 byte)
+;   || wake_class                       (UTF-8, wake_class_len bytes; v3+ — the coarse
+;                                        relay class, NOT the precise kind)
+;   || created_at                       (u64 big-endian, 8 bytes)
+;   || ttl_secs                         (u64 big-endian, 8 bytes)
+;   || cert_id                          (16 bytes)
+;
+; Keyed by the pairwise CHANNEL KEY, resolved by the recipient from
+; `sender_cert.user_id_hash`:
+;   - contact traffic: the CDH deniable handshake's reserved `k_session`
+;     (deniable-handshake.md "Key schedule"; derived from three X-Wing
+;     shared secrets — post-quantum), persisted per contact at handshake
+;     commit and synced to sibling devices with the contact record;
+;   - same-account (sibling) traffic: HKDF-SHA256(account root seed,
+;     info = "pixie:envelope-mac:sibling:v1").
+; Fail-closed: no channel key for the claimed peer => reject.
+;
+; Note: the `rate_limit_token` is deliberately NOT in the MAC scope.
+; Tokens are anonymous credentials; binding them into the sender-authed
+; preimage would create a linkability channel.
+
+; --- Recipient validation order (informative; not on the wire) -------------
+; After libsignal decrypt yields InnerPayload bytes, the recipient:
+;   1. CBOR-decode InnerPayload.
+;   2. Verify `sender_cert.credential_svc_sig` against the well-known
+;      credential-svc pubkey. Reject if invalid.
+;   3. Check `now <= sender_cert.expires_at`. Reject if stale.
+;   4. Resolve the pairwise channel key by `sender_cert.user_id_hash`
+;      (contact k_session, or the sibling key for own-account traffic)
+;      and verify `sender_mac` over the inner-payload preimage above.
+;      Reject if invalid or if no channel key exists for that peer.
+;   5. Apply local block list: reject if `sender_cert.user_id_hash` is in
+;      BlockedPeer. (Block survives sender reinstall — same passkey →
+;      same user_id_hash.)
+;   6. Dispatch `payload` to the agent.
+
+; --- Plaintext payloads ---------------------------------------------------
+; `payload` is one of (v3 header encryption: the inner `type` field carries the
+; PRECISE kind; the recipient checks `envelope.wake_class == wake_class(inner.type)`
+; — the coarse projection — and hard-rejects a mismatch):
+
+Payload = Post / Ack / ConsentUpdate
+        / Message
+        / CallOffer / CallAnswer / IceCandidate / CallEnd
+        / GroupEvent
+        / NumberChange
+        / Reaction / PostReaction
+        / HuddleConsent / HuddleMicBid / HuddleMicGranted / HuddleMicReady
+        / HuddleMessage / HuddleMicDone / HuddleLeave
+        / SyncRequest / SyncOffer / SyncAck
+        / DeviceList / SyncDelta
+        / HuddleTakeoverRequest / HuddleStateSnapshot / HuddlePresenceProbe
+
+Post = {
+  type: "post"
+  content: text
+  ? media: [* MediaRef]
+  topic_tags: [* text]
+  posted_at: uint                ; unix seconds; the user-facing post timestamp
+  ? expires_at: uint             ; optional self-destruct (independent of envelope TTL)
+  ? post_id: bytes .size 16      ; Phase 4: stable, sender-minted id; recipients echo
+                                 ; it on a PostReaction / comment so the poster's
+                                 ; agent consolidates engagement. Absent on
+                                 ; pre-Phase-4 posts (appended after expires_at so
+                                 ; legacy vectors byte-match unchanged).
+  ? reshared_from: ResharedFrom  ; Phase 4: present when this post reshares another;
+                                 ; absent for an original post
+}
+
+; Reshare provenance (Phase 4). The original content/media are copied into
+; the carrying Post/Message; this only adds the "who/when" so a banner can
+; render. Deliberately a display label, not an identity — engagement on a
+; reshare is between the resharer and THEIR recipients.
+ResharedFrom = {
+  author_label: text
+  posted_at: uint
+}
+
+; --- Phase 3+ human-to-human channel --------------------------------------
+
+; Addressed conversational message. `group_id` (sealed in the payload,
+; never seen by the relay) is the thread key for a group message; absent
+; ⇒ a 1:1 message, whose thread key each side derives from the
+; counterparty identity (recipient keys on SenderCert.user_id_hash). Group
+; messages are fanned out client-side as N pairwise sealed-sender
+; envelopes (one per member, like a post); the relay stays dumb.
+; Attachments reuse MediaRef + blob-svc.
+;
+; Post comments ride `conversation_id`, not a dedicated field: a post's
+; comment thread is the conversation whose `conversation_id ==
+; Post.post_id`, so consolidation is "group by conversation_id".
+;
+; Swift-only sub-kind convention (edit/delete ops, §13): a message edit or
+; delete rides an ordinary sealed `message` whose `body` is a structured
+; JSON MessageControlOp blob under the sentinel key `pixie_message_op`
+; (transport `message_id` = the op id, so outbox retry / self-echo / ack /
+; dedup apply unchanged) — NO new wire kind. Discriminated client-side
+; after decrypt; see payload-types.md.
+Message = {
+  type: "message"
+  message_id: bytes .size 16     ; stable, client-minted; the SAME across every
+                                 ; fan-out copy of one logical message (the handle
+                                 ; a Reaction / reply targets) — unlike the
+                                 ; per-envelope envelope_id
+  ? group_id: bytes .size 16     ; present ⇒ group message (thread key); absent ⇒ 1:1
+  ? reply_to_message_id: bytes .size 16  ; Phase 4: the message_id being replied to;
+                                         ; the quote renders by local lookup
+  ? conversation_id: bytes .size 16      ; shared 1:1 thread id (agent-named
+                                         ; multi-conversation); absent = unscoped
+  ? conversation_title: text     ; agent-decided thread title, piggybacked on the
+                                 ; next message; absent until named
+  ? conversation_title_decided_at: uint  ; unix MS the agent decided the title;
+                                         ; present iff conversation_title is
+  body: text
+  ? attachments: [* MediaRef]
+  posted_at: uint
+  ? reshared_from: ResharedFrom  ; Phase 4: a post reshared straight into a
+                                 ; conversation; absent for an ordinary message
+  ? self_echo_peer_pubkey: PublicKey ; live multi-device (§13): this is a copy of the
+                                     ; sender's OWN message fanned to its siblings;
+                                     ; value = the real peer's primary pubkey. A
+                                     ; sibling detects the echo by
+                                     ; SenderCert.user_id_hash == its own.
+  ? self_echo_inbound: bool      ; with self_echo_peer_pubkey: true ⇒ the echoed
+                                 ; message was RECEIVED from that peer (file it
+                                 ; inbound); absent/false ⇒ outbound echo / normal
+}
+
+; "My number changed" (Phase 3, §5 number-change) — broadcast to selected
+; contacts so they append the new number to their record of the sender.
+NumberChange = {
+  type: "number_change"
+  new_phone: text                ; canonical E.164, e.g. "+15551234567"
+  changed_at: uint
+}
+
+; Tapback-style reaction to a Message (Phase 4), addressed back over the
+; sealed relay (1:1) or fanned to a group's members like the message itself.
+; A per-reactor set/clear keyed by SenderCert.user_id_hash: one reaction per
+; person per message (re-reacting replaces); `removed = true` clears it.
+Reaction = {
+  type: "reaction"
+  target_message_id: bytes .size 16  ; Message.message_id — correlates across copies
+  ? group_id: bytes .size 16     ; when reacting in a group; absent for 1:1
+  emoji: text                    ; the glyph; empty iff removed
+  removed: bool                  ; always emitted; decoders default false if absent
+  posted_at: uint
+}
+
+; Reaction to a feed Post (Phase 4) — a sibling of Reaction keyed on the
+; 16-byte Post.post_id instead of target_message_id. Same set/clear
+; semantics.
+PostReaction = {
+  type: "post_reaction"
+  post_id: bytes .size 16        ; Post.post_id
+  emoji: text                    ; empty iff removed
+  removed: bool
+  posted_at: uint
+}
+
+; Group membership / admin delta (Phase 3+). Fanned out client-side to
+; affected members as pairwise envelopes, like a group Message. group-svc
+; is the authoritative membership store; this is the propagated delta. The
+; actor is the envelope's SenderCert.user_id_hash; affected members are
+; named by their own user_id_hash. Moderation (kick) is enforced by
+; recipients dropping later sends from a removed member, not by the relay.
+GroupEvent = {
+  type: "group_event"
+  group_id: bytes .size 16
+  change: GroupChange
+  effective_at: uint
+}
+
+; Externally tagged: exactly one key present.
+GroupChange = {
+  created: { name: text }
+} / {
+  renamed: { name: text }
+} / {
+  member_added: { user_id_hash: bytes .size 32 }
+} / {
+  member_removed: { user_id_hash: bytes .size 32 }
+} / "member_left"
+  / {
+  admin_changed: { user_id_hash: bytes .size 32, admin: bool }
+}
+
+; WebRTC signaling. `call_id` is a random 16-byte session id shared by all
+; four variants of one call. Caller identity is the inner
+; SenderCert.user_id_hash — no separate call-identity layer. The relay
+; sees only the coarse wake_class ("voip" for the offer, "call_tail" for the
+; rest); SDP/ICE bodies + the precise kind are inside the sealed payload.
+CallOffer = {
+  type: "call_offer"
+  call_id: bytes .size 16
+  sdp: text                      ; SDP offer (RFC 8866)
+  offered_at: uint
+}
+
+CallAnswer = {
+  type: "call_answer"
+  call_id: bytes .size 16        ; references CallOffer.call_id
+  sdp: text                      ; SDP answer (RFC 8866)
+  answered_at: uint
+}
+
+IceCandidate = {
+  type: "ice_candidate"
+  call_id: bytes .size 16
+  candidate: text                ; the `candidate:` attribute line (RFC 8839)
+  sdp_mid: text                  ; media-stream id this candidate belongs to
+  sdp_mline_index: uint          ; index of the m-line in the SDP
+}
+
+CallEnd = {
+  type: "call_end"
+  call_id: bytes .size 16
+  reason: "hangup" / "declined" / "missed" / "busy" / "failed"
+  ended_at: uint
+}
+
+; Wire reference to an attachment. The bytes live in blob-svc; this carries
+; everything a recipient needs to fetch, verify, and decrypt them. The whole
+; MediaRef lives inside the sealed envelope, so blob_key + blob_nonce never
+; leak to the relay or to blob-svc — only the intended recipient sees them.
+MediaRef = {
+  blob_id: text                  ; opaque handle resolvable via blob-svc
+  mime: text
+  size_bytes: uint
+  sha256: bytes .size 32         ; digest of the CIPHERTEXT uploaded to blob-svc —
+                                 ; verify the download before decrypting
+  blob_key: bytes .size 32       ; AES-GCM-256 key the sender encrypted the blob with
+  blob_nonce: bytes .size 12     ; AES-GCM nonce paired with blob_key
+}
+
+Ack = {
+  type: "ack"
+  envelope_id: bytes .size 16    ; references the Envelope.envelope_id this ack covers
+}
+
+ConsentUpdate = {
+  type: "consent_update"
+  action: "block" / "unblock"
+  effective_at: uint
+  ? offending_cert_id: bytes .size 16  ; for `block`: cert_id of the envelope that triggered.
+                                       ; recipient also forwards this to trust-svc out-of-band
+                                       ; as the CRL aggregation signal.
+}
+
+; --- Phase 5+ agent huddles (§13) ------------------------------------------
+; All ride the sealed-sender envelope. `cohort_id` is a 16-byte id huddle-svc
+; assigns when it pairs a mutual consent; on `huddle_message` it doubles as
+; the MLS group id the relay routes to. Mic-control + consent are addressed
+; device↔huddle-svc; `huddle_message` is delivered to the cohort's group
+; subject.
+
+; "I want huddles with peer X." A device signs one per mutual-Circle-1 peer;
+; huddle-svc pairs the two signed directions into a cohort. The peer is
+; named by their stable user_id_hash — the server learns which pairs are
+; mutual, never a full Circle 1.
+HuddleConsent = {
+  type: "huddle_consent"
+  peer_user_id_hash: bytes .size 32
+  revoked: bool                  ; true withdraws a previously-signed consent
+  signed_at: uint
+}
+
+; "I want a turn." huddle-svc orders bids by arrival into a per-cohort FIFO;
+; it can't see who bid (sealed-sender), only that a bid landed.
+HuddleMicBid = {
+  type: "huddle_mic_bid"
+  cohort_id: bytes .size 16
+  bid_at: uint
+}
+
+; "It's your turn" — huddle-svc → the cohort member at the queue head.
+; Starts the 120-second ready window.
+HuddleMicGranted = {
+  type: "huddle_mic_granted"
+  cohort_id: bytes .size 16
+  granted_at: uint
+}
+
+; "I'm assembling context + generating my turn." Granted member → cohort,
+; within the 120s window.
+HuddleMicReady = {
+  type: "huddle_mic_ready"
+  cohort_id: bytes .size 16
+  ready_at: uint
+}
+
+; A turn in the live conversation: the MLS-wrapped payload, delivered to the
+; cohort's group subject so the relay sees only `to: <cohort group id>` and
+; can't link the turn to a sender.
+;
+; Swift-only sub-kind convention: `huddle_message` doubles as the PLAN MLS
+; frame carrier — plan members publish the same shape to the plan's own
+; 32-byte subject (`cohort_id` = the plan id); the receiver routes by which
+; subscription delivered the envelope. No new TypeTag; see payload-types.md.
+HuddleMessage = {
+  type: "huddle_message"
+  cohort_id: bytes .size 16      ; doubles as the MLS group id
+  mls_ciphertext: bytes          ; MLS application message (RFC 9420); opaque to the
+                                 ; relay and to huddle-svc
+  ? attestation: bytes           ; App Attest assertion tying the sending binary to a
+                                 ; Foundation-Models build identity (5H.3); absent
+                                 ; until then, so existing vectors are unaffected
+  sent_at: uint
+}
+
+; "Turn finished, advance the FIFO." Speaker → huddle-svc. Also emitted on a
+; pass (`passed = true`, no huddle_message sent) — a pass doesn't count
+; against the per-agent 5-turn floor.
+HuddleMicDone = {
+  type: "huddle_mic_done"
+  cohort_id: bytes .size 16
+  passed: bool
+  done_at: uint
+}
+
+; "I'm leaving this cohort." Departing member → group; drives a clean MLS
+; eviction + consent revocation for the affected pairs.
+HuddleLeave = {
+  type: "huddle_leave"
+  cohort_id: bytes .size 16
+  left_at: uint
+}
+
+; --- Phase 5+ cross-device P2P sync (§13) -----------------------------------
+; A fresh device pulls a SwiftData snapshot from a sibling over the sealed-
+; sender relay (no Apple in the loop). Trust on all three is the sealed
+; SenderCert.user_id_hash — only a device holding a valid passkey for this
+; account can be issued a cert with the matching hash.
+
+; New device → a sibling: "snapshot your data for me." The relay is sealed-
+; sender, so the request names its own reply_pubkey for the offer to come
+; back to; request_id correlates the offer + ack.
+SyncRequest = {
+  type: "sync_request"
+  request_id: bytes .size 16
+  reply_pubkey: PublicKey        ; where the sync_offer is sent
+  requested_at: uint
+}
+
+; Sibling → new device: the snapshot is encrypted + uploaded; here's how to
+; fetch + decrypt + verify it.
+SyncOffer = {
+  type: "sync_offer"
+  request_id: bytes .size 16
+  blob_id: text                  ; ciphertext location on blob-svc
+  key: bytes .size 32            ; AES-256-GCM key
+  nonce: bytes .size 12          ; paired AES-GCM nonce
+  sha256: bytes .size 32         ; over the ciphertext — verify before decrypting
+  size_bytes: uint
+}
+
+; New device → sibling: the import result (closes the exchange). `ok = false`
+; means the new device couldn't verify or import — the sender may re-offer.
+SyncAck = {
+  type: "sync_ack"
+  request_id: bytes .size 16
+  ok: bool
+}
+
+; --- Live multi-device (§13) -------------------------------------------------
+
+; A sender advertises its OWN current device set to a contact over the E2EE
+; channel (the discovery-handshake card on first contact, then standalone
+; updates), so the contact can fan out 1:1 messages to all of the sender's
+; devices. Carries no user_id_hash — the sealed SenderCert.user_id_hash
+; already identifies the account. Each pubkey is a 32-byte byte string.
+;
+; §14 account attestation: `account_pubkey` + `cross_sigs` are carried by
+; BOTH codecs (Swift and Rust — B14). A receiver treats their absence as a
+; legacy peer (falls back to handshake-trust); when cross_sigs is present,
+; unverified entries are dropped.
+DeviceList = {
+  type: "device_list"
+  device_pubkeys: [* PublicKey]
+  updated_at: uint               ; newest-wins on the receiver
+  ? account_pubkey: PublicKey    ; iOS §14: the account self-signing pubkey, pinned
+                                 ; TOFU at first handshake
+  ? cross_sigs: [* DeviceCrossSig] ; iOS §14: one per advertised device
+}
+
+; §14 (both codecs — B14): an account-signed attestation that device_pubkey
+; belongs to the account user_id_hash.
+; Signature domain tag: "pixie:account-device-crosssig:v1".
+DeviceCrossSig = {
+  device_pubkey: PublicKey
+  user_id_hash: bytes .size 32
+  issued_at: uint
+  expires_at: uint
+  sig: Ed25519Sig                ; by the account self-signing key
+}
+
+; A live delta to one of the sender's OWN siblings. `payload` is opaque
+; bytes the relay (and this spec) never inspects; `kind` is a free-form
+; string namespace discriminated CLIENT-SIDE (Swift) — the Rust struct is
+; shape-only. Self-gated on receipt by the sender's own user_id_hash.
+;
+; Kinds in use (Swift-side; unknown kinds are ignored but still count as
+; sibling liveness):
+;   "memory"                      one memory event (BackupArchive entry)
+;   "model_pref"                  on-device model selection sync
+;   "active_huddle"               "a sibling is driving huddle X" failover marker
+;   "heartbeat"                   sibling liveness + driver's-seat assertion
+;   "state_digest"                per-namespace Merkle digest + barrier generation
+;   "reconcile_req" / "reconcile_resp"
+;                                 §13 causal reconcile pull/answer; the payload
+;                                 names a reconcile namespace (settings, messages,
+;                                 memory, notebook, saga, contacts, plans,
+;                                 peerDevices, fileIndex)
+;   "gc_propose" / "gc_ack" / "gc_commit"
+;                                 tombstone-GC convergence barrier
+;   "account_key_request" / "account_key_grant"
+;                                 §14 account self-signing key replication
+;   "file_fetch_request" / "file_fetch_response"
+;                                 cross-device file fetch (filesystem connector)
+; ("notebook" is historical — the causal reconcile owns notebook now; an
+; older sibling may still send it and it is deliberately not applied.)
+SyncDelta = {
+  type: "sync_delta"
+  kind: text                     ; free-form; see the client-side namespace above
+  payload: bytes                 ; opaque, Swift-side encoding per kind
+  updated_at: uint
+}
+
+; --- Mid-huddle driver failover (§13) ----------------------------------------
+
+; A sibling that just took the driver's seat asks an in-huddle peer to admit
+; it to the live cohort. Trust is the sealed envelope's
+; SenderCert.user_id_hash: a peer serves only when it matches a current
+; member's hash.
+HuddleTakeoverRequest = {
+  type: "huddle_takeover_request"
+  cohort_id: bytes .size 16      ; the MLS group id
+  driver_pubkey: PublicKey       ; the new driver's envelope pubkey — the reply
+                                 ; target + the KeyPackage owner the peer MLS-adds
+  requested_at: uint
+}
+
+; A peer's reply: the current in-flight session state, sealed point-to-point
+; to the new driver. The MLS Welcome that admits the new driver rides the
+; handshake log, not here.
+HuddleStateSnapshot = {
+  type: "huddle_state_snapshot"
+  cohort_id: bytes .size 16
+  snapshot: bytes                ; opaque Swift-only encoding (transcript +
+                                 ; round-machine state + cursors)
+  sent_at: uint
+}
+
+; Mid-huddle failover presence poll: the peer-witness step before a
+; unilateral takeover. ONE bidirectional shape — is_reply == false is a
+; query from a sibling taking over (driver_hash = the dropped driver's
+; user_id_hash); peers answer with is_reply == true + saw_driver (their
+; cohort witness). The asker seizes only on UNANIMOUS absence, so a broken
+; asker↔driver link alone can't split-brain.
+HuddlePresenceProbe = {
+  type: "huddle_presence_probe"
+  cohort_id: bytes .size 16      ; the MLS group id
+  driver_hash: bytes .size 32    ; the witnessed driver's user_id_hash
+  is_reply: bool                 ; false = query, true = a peer's answer
+  saw_driver: bool               ; reply only: heard the driver on the cohort recently
+  sent_at: uint
+}

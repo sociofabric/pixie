@@ -1,0 +1,338 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (slice S7)
+   Model 2: v4 sealed-sender ENVELOPE BINDING (channel-MAC sender auth)
+   =====================================================================
+
+   WHAT THIS MODELS (and why libsignal doesn't cover it)
+   -----------------------------------------------------
+   The message BODY is a libsignal ciphertext — its confidentiality,
+   integrity and ratchet properties are proven upstream (Signal's
+   published analyses); we do NOT re-prove them.  Here the body is an
+   opaque blob (an idealized secret channel carries its contents).
+
+   What libsignal does NOT prove is OUR envelope binding around it:
+
+     header    = (envelope_id, to, wake_class, created_at, ttl, cert_id)
+     inner MAC = HMAC(chkey, header)         (* v4 — PQ W1.1 *)
+     SenderCert: identity service binds sender pubkey -> user_id_hash
+     wire      = header || mac || cert || body(opaque)
+
+   v4 (PQ W1.1) replaces the v2/v3 inner Ed25519 SIGNATURE with a MAC
+   under the pairwise CHANNEL KEY `chkey` — the CDH deniable handshake's
+   `k_session` (derived from three X-Wing shared secrets, hence
+   post-quantum), which the recipient RESOLVES from the cert's
+   `user_id_hash`.  Rationale (ARCHITECTURE "intuition-inverting
+   corollary", ePrint 2025/1090): envelope sender auth is a REAL-TIME
+   property; a long-lived signature is a durable, transferable,
+   third-party-verifiable who-said-what proof that damages everlasting
+   deniability.  A symmetric MAC over the established PQ channel is
+   simultaneously PQ-unforgeable and deniable (either party — indeed any
+   device of either account — could have produced it).  The DENIABILITY
+   of this construction is proven separately (cdh_deniability.ec, an
+   exact/probability-0 equivalence, hence information-theoretic); HERE we
+   prove the AUTHENTICATION and tamper-evidence survive the switch.
+
+   The relay (or any network attacker) sees and can rewrite all of it.
+   The properties that make sealed sender safe to route are:
+
+     (a) AUTHENTICATION: an envelope the recipient accepts as coming
+         from an honest cert holder was really sent, with exactly that
+         header, by a holder of that account's channel key — injective
+         agreement (each acceptance maps to a DISTINCT send; replays are
+         dropped by the recipient's envelope_id dedup, modeled as a
+         table).
+     (b) TAMPER-EVIDENCE: flipping any header field in flight — most
+         interestingly re-addressing `to` or swapping `cert_id` —
+         makes the recipient reject.
+
+   The CERT-STAPLING defense is now structural: the recipient resolves
+   the MAC key by the cert's `user_id_hash`, so an attacker who staples
+   an HONEST user's cert onto its own traffic forces resolution of that
+   honest account's channel key — which the attacker does not hold — and
+   the MAC check fails.  (Under v2/v3 the analogous defense was that the
+   attacker lacked the honest user's Ed25519 signing key.)
+
+   Conservative choices (attacker gets MORE power than the real relay):
+     - The envelope travels in the CLEAR on the public channel: in
+       production it is additionally wrapped in the anonymous X-Wing
+       DiscoveryBox / session layer (model 1).  Authentication must —
+       and does — survive even with that outer layer stripped.
+     - Registration is OPEN: the attacker can register its own keys
+       with the identity service, get valid SenderCerts, AND establish
+       channel keys with honest recipients (that's real life — anyone
+       can make an account and run the handshake).  The queries
+       therefore say: acceptance is either backed by an honest send, or
+       the cert holder is one of the attacker's OWN accounts (whose
+       channel key the attacker holds).  What can never happen is the
+       attacker's envelope being attributed to an HONEST user.
+
+   OUT OF SCOPE (documented, deliberate)
+   -------------------------------------
+     - Compromise of an honest account's channel key (`chkey`)
+       (key-compromise threat model, handled by re-handshake / device
+       revocation — see "My devices").
+     - ttl/created_at SEMANTICS (expiry clocks): we prove the fields
+       are bound, not that clocks behave.
+     - Cert revocation/expiry lifecycle.
+     - The MAC is over a domain-tagged header (mac_tag below); the
+       implementation MUST domain-separate this MAC from other uses of
+       the same channel key — the model bakes that in.
+     - ABSTRACTION: `chkey` is modeled as ONE key per honest account
+       (its `k_session`), resolved by uid, rather than a distinct key
+       per (sender,recipient) pair.  This is conservative for
+       AUTHENTICATION against the network attacker (the attacker reads
+       no honest key either way) and only widens the honest forgery set
+       — which is the deniability direction, proven separately.
+   ===================================================================== *)
+
+free net: channel.
+
+(* ---------- Types ---------- *)
+type sk.      (* Ed25519 private key (cert subject / KT identity) *)
+type pk.      (* Ed25519 public key *)
+type mkey.    (* pairwise channel key (CDH k_session) *)
+type uid_t.   (* user_id_hash *)
+type cid_t.   (* cert_id *)
+type eid_t.   (* envelope_id *)
+
+(* ---------- Ed25519 signatures (identity-service certs) ---------- *)
+fun spk(sk): pk.
+fun sign(sk, bitstring): bitstring.
+(* message-recovering check: verifysig(sig, pk) yields the signed
+   message iff sig is a valid signature under pk *)
+reduc forall k: sk, m: bitstring; verifysig(sign(k, m), spk(k)) = m.
+
+(* ---------- HMAC (inner sender MAC, v4) ---------- *)
+(* Deterministic keyed MAC (HMAC-SHA256): the recipient recomputes and
+   compares.  Unforgeable without the key — the only way to produce
+   mac(k, m) is to hold k. *)
+fun mac(mkey, bitstring): bitstring.
+
+(* ---------- Channel-key directory (PRIVATE) ---------- *)
+(* The recipient resolves the pairwise channel key by the cert's uid.
+   Modeled as a private table: honest accounts insert their own key;
+   attacker accounts insert a key the attacker is ALSO handed.  The
+   attacker cannot read an honest account's entry (ProVerif tables are
+   private), so it cannot forge an honest MAC. *)
+table chankey(uid_t, mkey).
+
+(* ---------- Domain-separation constants ---------- *)
+const cert_tag: bitstring.  (* "pixie:sender-cert:v2"  — identity-service cert *)
+const mac_tag:  bitstring.  (* "pixie:envelope-mac:v4" — inner sender MAC      *)
+
+(* ---------- Recipient-side replay suppression ---------- *)
+(* The recipient store dedups on envelope_id: an id is processed once.
+   Scoped per recipient (selfu), matching the per-device store.
+
+   TWO PIECES, deliberately:
+   1. the `seen` table + get/else below = the dedup MECHANISM;
+   2. the `restriction` further down = the store's ATOMICITY.
+   ProVerif's Horn-clause abstraction is monotone (facts persist, so
+   get-then-insert is not atomic): without the restriction it reports
+   an injectivity "attack" where two parallel copies of the recipient
+   both pass `get seen(...)` before either inserts — double-accepting
+   the SAME envelope.  That trace is a false attack against OUR store
+   (envelope dedup is a transactional insert-if-absent) but a REAL
+   attack against any non-transactional dedup — treat that as a proof
+   obligation on the implementation, stated here explicitly instead of
+   silently lost. *)
+table seen(uid_t, eid_t).
+
+(* ---------- Events ---------- *)
+(* CA/identity-service issued cert cid binding some pubkey to uid *)
+event CertIssued(cid_t, uid_t).
+(* uid belongs to an attacker-controlled account (attacker holds its
+   channel key) *)
+event CompromisedUser(uid_t).
+(* honest holder of (uid, cid) sent an envelope with exactly this header *)
+event SentHdr(uid_t, eid_t, uid_t, bitstring, bitstring, bitstring, cid_t).
+(* recipient accepted an envelope, attributing it to uid via the cert *)
+event AcceptedHdr(uid_t, eid_t, uid_t, bitstring, bitstring, bitstring, cid_t).
+(* projections used by the dedicated tamper queries *)
+event SentTo(uid_t, eid_t, uid_t).
+event AcceptedTo(uid_t, eid_t, uid_t).
+event SentCid(uid_t, eid_t, cid_t).
+event AcceptedCid(uid_t, eid_t, cid_t).
+(* acceptance occurrence marker (fresh nonce per acceptance) — carrier
+   for the store-atomicity restriction below *)
+event AcceptedOnce(uid_t, eid_t, bitstring).
+(* liveness *)
+event SanityAccept.
+
+(* ---------- ASSUMPTION, stated as a trace restriction ----------------
+   The recipient store processes a given envelope_id AT MOST ONCE per
+   recipient: dedup is an atomic insert-if-absent (transactional), so
+   two acceptances of the same (recipient, envelope_id) cannot both
+   happen.  This is exactly the store guarantee ProVerif's monotone
+   table abstraction cannot express (see the `seen` table comment); it
+   is an explicit PROOF OBLIGATION on the store implementation, and it
+   is what upgrades the header agreement from plain to INJECTIVE. *)
+restriction s: uid_t, e: eid_t, o1: bitstring, o2: bitstring;
+  event(AcceptedOnce(s, e, o1)) && event(AcceptedOnce(s, e, o2)) ==> o1 = o2.
+
+(* =====================================================================
+   QUERIES
+   ===================================================================== *)
+
+(* ---- (a) AUTHENTICATION: injective agreement on the header ----------
+   WHY: this is the anti-forgery core.  If the recipient accepts an
+   envelope as coming from cert holder u with header fields
+   (envelope_id, to, type_tag, created_at, ttl, cert_id), then either
+   (i) an honest holder of u's channel key sent exactly that header, and
+   each acceptance corresponds to a DISTINCT send (injectivity — replays
+   are killed by the envelope_id dedup, whose atomicity is the stated
+   restriction above), or (ii) u is one of the attacker's own accounts
+   (open registration — the attacker "forging" mail from itself is not
+   an attack).
+   A relay that forges, replays, or splices headers onto honest users
+   would falsify this.  Note the forgery/tampering half does NOT rest
+   on the restriction — ProVerif proves the plain (non-injective)
+   agreement even without it; the restriction only carries replay.
+   EXPECT: true. *)
+query u: uid_t, e: eid_t, t: uid_t, g: bitstring, c: bitstring,
+      l: bitstring, i: cid_t;
+  inj-event(AcceptedHdr(u, e, t, g, c, l, i)) ==>
+    inj-event(SentHdr(u, e, t, g, c, l, i)) || event(CompromisedUser(u)).
+
+(* ---- (b-1) TAMPER-EVIDENCE: re-addressing (`to` swap) ----------------
+   WHY: a malicious relay redirecting an honest envelope to a different
+   recipient (mailbox misdelivery, targeted spam attribution) must be
+   detected.  `to` is under the inner MAC, so an accepted (sender,
+   envelope_id, to) triple must be exactly what the sender MACed.
+   (Logically implied by (a); stated separately so the gate names the
+   attack.)
+   EXPECT: true. *)
+query u: uid_t, e: eid_t, t: uid_t;
+  event(AcceptedTo(u, e, t)) ==>
+    event(SentTo(u, e, t)) || event(CompromisedUser(u)).
+
+(* ---- (b-2) TAMPER-EVIDENCE: cert substitution (`cert_id` swap) -------
+   WHY: swapping the cert (mis-attributing a message to another user —
+   the classic "identity key confusion") must be detected.  cert_id is
+   inside the MACed header AND must match the cert actually presented;
+   an accepted (sender, envelope_id, cert_id) triple is exactly what
+   the sender MACed.  With v4 this is doubly enforced: the key that
+   verifies the MAC is itself RESOLVED from the presented cert's uid, so
+   a stapled cert points at a key the sender does not hold.
+   EXPECT: true. *)
+query u: uid_t, e: eid_t, i: cid_t;
+  event(AcceptedCid(u, e, i)) ==>
+    event(SentCid(u, e, i)) || event(CompromisedUser(u)).
+
+(* ---- (b-3) CERT PROVENANCE ------------------------------------------
+   WHY: attribution flows only through the identity service.  ANY
+   accepted envelope (honest or attacker-sent) is attributed to a
+   (cert_id, user_id_hash) pair the identity service actually issued —
+   i.e. SenderCerts cannot be forged and the pubkey->uid binding cannot
+   be rewired by the relay.
+   EXPECT: true. *)
+query u: uid_t, e: eid_t, t: uid_t, g: bitstring, c: bitstring,
+      l: bitstring, i: cid_t;
+  event(AcceptedHdr(u, e, t, g, c, l, i)) ==> event(CertIssued(i, u)).
+
+(* ---- Sanity: an honest envelope is actually deliverable --------------
+   EXPECT: REACHABLE — ProVerif reports "not event(SanityAccept) is
+   false".  Guards against vacuously-true authentication. *)
+query event(SanityAccept).
+
+(* =====================================================================
+   PROCESSES
+   ===================================================================== *)
+
+(* -- Honest sender: one per (user, cert), unbounded envelopes --------- *)
+(* The attacker (as the app's peer/scheduler) chooses whom we write to
+   and every non-MACed field: to, type_tag, created_at, ttl.  Strongest
+   form: even with fully attacker-directed traffic, binding holds.  The
+   sender MACs under its account channel key `cku`. *)
+let Sender(cku: mkey, u: uid_t, cid: cid_t, cert: bitstring) =
+  ! (
+    in(net, (to: uid_t, ttag: bitstring, created: bitstring, ttl: bitstring));
+    new eid: eid_t;
+    new body: bitstring;  (* opaque libsignal ciphertext (proven upstream);
+                             its plaintext rides the idealized secret
+                             channel that libsignal provides *)
+    let hdr = (mac_tag, eid, to, ttag, created, ttl, cid) in
+    event SentHdr(u, eid, to, ttag, created, ttl, cid);
+    event SentTo(u, eid, to);
+    event SentCid(u, eid, cid);
+    out(net, (hdr, mac(cku, hdr), cert, body))
+  ).
+
+(* -- Honest recipient (user with uid selfu) --------------------------- *)
+let Recipient(pkCA: pk, selfu: uid_t) =
+  ! (
+    in(net, (hdr: bitstring, tag: bitstring, cert: bitstring, body: bitstring));
+    (* parse the header *)
+    let (=mac_tag, eid: eid_t, to: uid_t, ttag: bitstring,
+         created: bitstring, ttl: bitstring, cid: cid_t) = hdr in
+    (* 1. the envelope must be addressed to me *)
+    if to = selfu then
+    (* 2. verify the SenderCert against the pinned identity-service key;
+          it yields the sender's pubkey and user_id_hash, and its cert id
+          must EQUAL the cert_id named in the MACed header *)
+    let (=cert_tag, =cid, pks: pk, us: uid_t) = verifysig(cert, pkCA) in
+    (* 3. RESOLVE the channel key by the cert's uid (fail-closed: no
+          entry -> no branch -> reject), then verify the inner MAC.  This
+          is the cert-stapling defense: a stapled honest cert forces the
+          honest key, which the forger lacks. *)
+    get chankey(=us, ck) in
+    if tag = mac(ck, hdr) then
+    (* 4. replay suppression: envelope_id must be fresh for this store *)
+    get seen(=selfu, =eid) in 0
+    else
+      insert seen(selfu, eid);
+      new once: bitstring;
+      event AcceptedOnce(selfu, eid, once);
+      event AcceptedHdr(us, eid, to, ttag, created, ttl, cid);
+      event AcceptedTo(us, eid, to);
+      event AcceptedCid(us, eid, cid);
+      event SanityAccept
+  ).
+
+(* -- Main -------------------------------------------------------------- *)
+
+process
+  (* The identity service ("CA"): its verifying key is pinned in every
+     client and public to the attacker. *)
+  new skCA: sk;
+  out(net, spk(skCA));
+  (
+    (* Honest users: fresh device key + uid + CHANNEL KEY; the identity
+       service issues a SenderCert binding spk(sku) -> u under cert id
+       cid.  The channel key `cku` is inserted into the private directory
+       (recipients resolve it by uid) and is NEVER published.  Each
+       honest user both sends and receives. *)
+    ! (
+      new sku: sk;
+      new u: uid_t;
+      new cid: cid_t;
+      new cku: mkey;
+      event CertIssued(cid, u);
+      let cert = sign(skCA, (cert_tag, cid, spk(sku), u)) in
+      insert chankey(u, cku);
+      (* pubkey, uid, cert id and the cert itself are all public;
+         cku is secret (only in the private directory) *)
+      out(net, (spk(sku), u, cid, cert));
+      ( Sender(cku, u, cid, cert) | Recipient(spk(skCA), u) )
+    )
+  |
+    (* OPEN REGISTRATION: the attacker brings any public key it likes
+       (it holds the private half), gets a valid SenderCert for a fresh
+       account, AND establishes that account's channel key — which we
+       HAND to the attacker (out to net) and register in the directory so
+       an honest recipient will resolve it.  These accounts are flagged
+       CompromisedUser: mail from them is legitimately "attacker mail" —
+       the queries prove it can never be attributed to an HONEST uid.
+       The attacker gets NO honest account's channel key. *)
+    ! (
+      in(net, apk: pk);
+      new au: uid_t;
+      new acid: cid_t;
+      new ack: mkey;
+      event CertIssued(acid, au);
+      event CompromisedUser(au);
+      insert chankey(au, ack);
+      out(net, (au, acid, sign(skCA, (cert_tag, acid, apk, au)), ack))
+    )
+  )

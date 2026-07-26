@@ -1,0 +1,107 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (PQ §4E)
+   Model 3b: CDH v1 — KEY-COMPROMISE-IMPERSONATION resistance
+   =====================================================================
+
+   WHY A SEPARATE FILE (not a scenario in cdh.pv)
+   ----------------------------------------------
+   Obligation (5).  This is the SAME DH-shaped X-Wing KEM model as cdh.pv
+   (see that file's header for the construction and the DH-abstraction
+   rationale), specialized to the KCI threat.  It is its own file because
+   composing the "Bob's long-term key is leaked" scenario with the AUTH and
+   forward-secrecy scenarios inside a single ProVerif process explodes the
+   clause saturation (10k+ rules, does not terminate), whereas each proves
+   in well under a second alone — a mechanization artifact, not a modelling
+   choice.  Independent keys, independent run.
+
+   THE PROPERTY
+   ------------
+   KCI: compromise of the CALLEE's long-term secret dk_B must NOT let a
+   third party impersonate SOMEONE ELSE *to* Bob.  Concretely: even holding
+   dk_B, the attacker cannot make an honest callee (Bob) COMMIT an ack as
+   coming from an honest caller Alice unless Alice actually ran.  The reason
+   is asymmetry of the three secrets: to forge the ack tag tau_A the
+   attacker needs ss_R — which Bob encapsulated to Alice's DK_A, so it is
+   recoverable only with dk_A (which the attacker lacks) or by being the
+   encapsulator (Bob, honest) — plus ss_E.  dk_B alone yields ss_H, which
+   is not enough.
+
+   The dual direction (impersonating Bob *to* Alice) is INTENTIONALLY NOT
+   claimed: holding dk_B is exactly the power to be Bob toward Alice.  KCI
+   resistance is one-directional by definition; cdh.pv's (a)/(b) hold under
+   NO compromise, this file adds the dk_B leak and keeps only the
+   still-true direction.
+   ===================================================================== *)
+
+free net: channel.
+
+(* ---------- X-Wing KEM interface (DH-shaped; see cdh.pv header) ---------- *)
+type G. type expo. type prkT. type keyT.
+fun gg(expo): G.
+fun dhk(expo, G): G.
+equation forall a: expo, b: expo; dhk(a, gg(b)) = dhk(b, gg(a)).
+fun hsh(bitstring): bitstring.
+fun extract3(G, G, G): prkT.
+fun expandCB(prkT, bitstring): keyT.
+fun expandCA(prkT, bitstring): keyT.
+fun hmac(keyT, bitstring): bitstring.
+const cdh_v1: bitstring.
+
+event CallerRanK(G, bitstring, bitstring).    (* honest caller produced tau_A as DK_A *)
+event CalleeAcceptK(G, bitstring, bitstring). (* Bob committed an ack attributed to DK_A *)
+event HonestCallerK(G).                       (* DK_A is an honest caller identity *)
+
+(* ---- (kci) IMPERSONATION *to* Bob is impossible even with dk_B leaked --
+   Bob commits (verifies tau_A) attributing to an honest caller DK_A only
+   if that honest caller actually ran on the same transcript H.  INJECTIVE.
+   EXPECT: true. *)
+query dka: G, v: bitstring, h: bitstring;
+  inj-event(CalleeAcceptK(dka, v, h)) && event(HonestCallerK(dka))
+    ==> inj-event(CallerRanK(dka, v, h)).
+
+(* liveness: Bob's commit is reachable, so the KCI proof is not vacuous.
+   EXPECT: REACHABLE ("not event(..) is false"). *)
+query dka: G, v: bitstring, h: bitstring; event(CalleeAcceptK(dka, v, h)).
+
+(* honest caller (Alice): dk_A is NOT leaked *)
+let CallerK(dkA: expo, DKB: G) =
+  ! (
+    new ek: expo; let ekApub = gg(ek) in
+    in(net, cid: bitstring);
+    new eH: expo; let ctH = gg(eH) in let ssH = dhk(eH, DKB) in
+    let DKA = gg(dkA) in
+    out(net, (DKA, ekApub, ctH, cid));
+    in(net, (ctR: G, ctE: G, tauB: bitstring));
+    let ssR = dhk(dkA, ctR) in let ssE = dhk(ek, ctE) in
+    let H = hsh((cdh_v1, DKA, DKB, ekApub, ctH, ctR, ctE, cid)) in
+    let prk = extract3(ssH, ssR, ssE) in
+    if tauB = hmac(expandCB(prk, H), H) then
+      let tauA = hmac(expandCA(prk, H), H) in
+      event CallerRanK(DKA, cdh_v1, H);
+      out(net, (cid, tauA))
+  ).
+
+(* honest callee (Bob): its long-term dk_B is leaked in main *)
+let CalleeK(dkB: expo) =
+  ! (
+    in(net, (DKA: G, ekApub: G, ctH: G, cid: bitstring));
+    let ssH = dhk(dkB, ctH) in
+    new eE: expo; let ctE = gg(eE) in let ssE = dhk(eE, ekApub) in
+    new eR: expo; let ctR = gg(eR) in let ssR = dhk(eR, DKA) in
+    let DKB = gg(dkB) in
+    let H = hsh((cdh_v1, DKA, DKB, ekApub, ctH, ctR, ctE, cid)) in
+    let prk = extract3(ssH, ssR, ssE) in
+    let tauB = hmac(expandCB(prk, H), H) in
+    out(net, (ctR, ctE, tauB));
+    in(net, (cid2: bitstring, tauA: bitstring));
+    if tauA = hmac(expandCA(prk, H), H) then
+      event CalleeAcceptK(DKA, cdh_v1, H)
+  ).
+
+process
+  new dkA: expo; new dkB: expo;
+  out(net, (gg(dkA), gg(dkB)));
+  event HonestCallerK(gg(dkA));
+  out(net, dkB);                          (* KCI: Bob's long-term secret is public *)
+  ( CallerK(dkA, gg(dkB)) | CalleeK(dkB) )

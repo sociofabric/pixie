@@ -1,0 +1,1 @@
+sync_delta: a live Notebook/memory delta to the sender's OWN siblings (device-only multi-device). `payload` is opaque bytes (a Swift BackupArchive entry); `kind` is "notebook"|"memory". Self-gated on receipt by the sender's own user_id_hash.

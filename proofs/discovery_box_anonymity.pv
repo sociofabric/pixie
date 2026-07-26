@@ -1,0 +1,126 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (slice S7)
+   Model 1e: DiscoveryBox sender ANONYMITY (observational equivalence)
+   =====================================================================
+
+   WHY THIS FILE EXISTS SEPARATELY
+   -------------------------------
+   This is query (e) of the DiscoveryBox slice.  ProVerif proves
+   diff-equivalence on a biprocess (choice[...]), and an equivalence
+   run does not mix with the secrecy/correspondence queries in
+   discovery_box_xwing.pv — one ProVerif run proves one kind of
+   property.  Same crypto theory as the main model, verbatim.
+
+   THE PROPERTY (maps to: metadata privacy)
+   ----------------------------------------
+   The DiscoveryBox is deliberately anonymous at the transport layer:
+   the wire format is xwing_ct || nonce || aead_ct, with NO sender
+   identity, key id, or signature outside the plaintext.  The sender's
+   authenticity (its SenderCert) travels INSIDE the AEAD plaintext.
+   The relay must not be able to tell WHICH sender sealed a given box
+   to a recipient.
+
+   Formalization — a strong left/right game: the ATTACKER supplies the
+   two candidate plaintexts (think: SenderCert_A || hello_A  versus
+   SenderCert_B || hello_B, both fully known to the attacker because
+   certs are public), and the honest sender seals choice[mA, mB].
+   ProVerif proves the two resulting systems observationally
+   equivalent: the transcript — X-Wing ciphertext, nonce, AEAD box,
+   plus an honest recipient that opens boxes and acks — leaks nothing
+   about which plaintext (hence which sender identity) is inside.
+   Attacker-chosen plaintexts subsume any concrete A-vs-B sender pair:
+   if no attacker-chosen pair is distinguishable, certainly no real
+   cert pair is.
+
+   Why the encapsulation side is also fine: ct_X = g^e and
+   ct_M = Enc(pk_R; r) are functions of FRESH per-box randomness and
+   the RECIPIENT's public key only — the sender's identity never enters
+   KEM encapsulation.  The model reflects that structurally (e, r, n
+   are new per box), so the only identity-dependent wire bytes are
+   under the AEAD, and the equivalence rests on AEAD confidentiality.
+
+   SCOPE — honest about what this does NOT prove
+   ---------------------------------------------
+   - Recipient anonymity is NOT claimed: the attacker knows which
+     X-Wing public key a box was sealed to if it watched the sender
+     fetch it; hiding the RECIPIENT is the relay/transport layer's job
+     (sealed routing), not the box's.
+   - Traffic analysis (timing, sizes, IPs) is out of scope of any
+     symbolic model.  Real plaintexts are padded per the wire contract;
+     the symbolic model has no lengths at all.
+   - The recipient here acks with a constant.  If the APPLICATION
+     answers A and B observably differently after opening the box,
+     that is an app-layer leak outside the sealed-box contract.
+
+   EXPECTED VERDICT: "Observational equivalence is true".
+   ===================================================================== *)
+
+free net: channel.
+
+(* ---------- Crypto theory: identical to discovery_box_xwing.pv ---------- *)
+
+type xsk.    (* X25519 private scalar *)
+type xpk.    (* X25519 public value / classical ciphertext half *)
+type msk.    (* ML-KEM-768 decapsulation key *)
+type mpk.    (* ML-KEM-768 encapsulation key *)
+type mrand.  (* ML-KEM encapsulation randomness *)
+type mct.    (* ML-KEM ciphertext *)
+type ss.     (* shared secrets *)
+type key.    (* AEAD key *)
+type nonce.  (* AEAD nonce *)
+type tag.    (* HKDF domain tag *)
+
+fun xpub(xsk): xpk.
+fun xdh(xsk, xpk): ss.
+equation forall a: xsk, b: xsk; xdh(a, xpub(b)) = xdh(b, xpub(a)).
+
+fun mpub(msk): mpk.
+fun mencap(mpk, mrand): mct.
+fun mss(mpk, mrand): ss.
+reduc forall k: msk, r: mrand; mdecap(k, mencap(mpub(k), r)) = mss(mpub(k), r).
+
+fun combine(ss, ss, xpk, xpk): ss.   (* X-Wing combiner, label folded in *)
+fun hkdf(ss, tag): key.
+
+fun aead(key, nonce, bitstring): bitstring.
+reduc forall k: key, n: nonce, m: bitstring; adec(k, n, aead(k, n, m)) = m.
+
+const tag_hello: tag.
+
+(* Constant ack: the recipient's observable behavior on a successful
+   open is identical whatever the plaintext was. *)
+const ack: bitstring.
+
+(* ---------- The biprocess ---------- *)
+
+process
+  (* One honest recipient; its X-Wing public key is public. *)
+  new xskR: xsk; new mskR: msk;
+  let pkx = xpub(xskR) in
+  let pkm = mpub(mskR) in
+  out(net, (pkx, pkm));
+  (
+    (* Honest sender: seals attacker-chosen plaintext mA (left system)
+       or mB (right system) to the recipient.  Everything else about
+       the two systems is byte-identical. *)
+    ! (
+      in(net, (mA: bitstring, mB: bitstring));
+      new e: xsk; new r: mrand; new n: nonce;
+      let ctx = xpub(e) in
+      let ctm = mencap(pkm, r) in
+      let k = hkdf(combine(mss(pkm, r), xdh(e, pkx), ctx, pkx), tag_hello) in
+      out(net, (ctx, ctm, n, aead(k, n, choice[mA, mB])))
+    )
+  |
+    (* Honest recipient: opens anything the network delivers, acks with
+       a constant.  Present so the equivalence also holds in the face
+       of a decryption "oracle", not just for passive transcripts. *)
+    ! (
+      in(net, (ctx: xpk, ctm: mct, n: nonce, c: bitstring));
+      let ssm = mdecap(mskR, ctm) in
+      let k = hkdf(combine(ssm, xdh(xskR, ctx), ctx, pkx), tag_hello) in
+      let pt = adec(k, n, c) in
+      out(net, ack)
+    )
+  )

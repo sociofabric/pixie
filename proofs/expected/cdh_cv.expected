@@ -1,0 +1,4 @@
+RESULT Proved secrecy of k_session
+RESULT Proved forall h: thash, dka: kempkey; inj-event(CalleeAccept(dka, h)) ==> inj-event(CallerRun(dka, h))
+RESULT Proved forall h: thash, dkb: kempkey; inj-event(CallerAccept(dkb, h)) ==> inj-event(CalleeRun(dkb, h))
+RESULT Could not prove forall h: thash, dka: kempkey; event(CalleeAccept(dka, h)) ==> false; forall h: thash, dkb: kempkey; event(CallerAccept(dkb, h)) ==> false.

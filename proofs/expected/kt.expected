@@ -1,0 +1,12 @@
+RESULT event(BindM(v,p,k)) ==> event(RootSignedM(v,ep,rt)) && event(IncludedM(rt,p,k)) is true.
+RESULT event(BindM(v,p,k)) ==> event(IncludedM(rt,p,k)) is true.
+RESULT event(AcceptedSTHM(v,ep,rt)) ==> event(RootSignedM(v,ep,rt)) is true.
+RESULT event(BindM(v,p,k)) ==> v = kt_v1 is true.
+RESULT event(AcceptedSTHM(v,ep,rt)) ==> v = kt_v1 is true.
+RESULT event(AcceptedSTHRml(v,ep,rt)) ==> event(EdSignedRml(ep,rt)) is true.
+RESULT event(AcceptedSTHRed(v,ep,rt)) ==> event(MlSignedRed(ep,rt)) is true.
+RESULT event(WeakBind(p,k)) ==> event(IncludedW(rt,p,k)) is false.
+RESULT not event(BindM(v,p,k)) is false.
+RESULT not event(AcceptedSTHM(v,ep,rt)) is false.
+RESULT not event(AcceptedSTHRml(v,ep,rt)) is false.
+RESULT not event(AcceptedSTHRed(v,ep,rt)) is false.

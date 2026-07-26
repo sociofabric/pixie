@@ -1,0 +1,319 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (PQ 4E)
+   Model: CDH v1 -- Pixie Deniable Discovery Handshake
+   COMPUTATIONAL (game-based) security proof -- CryptoVerif 2.12
+   Companion to the symbolic ProVerif models cdh*.pv.
+   Spec of record: protocol/deniable-handshake.md
+   =====================================================================
+
+   WHAT THIS FILE IS
+   -----------------
+   A mechanized computational proof, in CryptoVerif's channel front-end, of
+   the two headline security properties of the CDH v1 KEM+MAC deniable AKE:
+
+     (1) SESSION-KEY SECRECY -- k_session is indistinguishable from random to
+         a Dolev-Yao attacker when the two endpoints are honest.
+     (2) INJECTIVE MUTUAL AUTHENTICATION -- key-confirmation agreement in both
+         directions, on the full transcript hash H, with no replays.
+
+   These are the computational analogues of the symbolic results in cdh.pv;
+   here the attacker is probabilistic poly-time and the guarantees hold up to
+   the standard cryptographic advantages (IND-CCA2, ROM, SUF-CMA), not just in
+   the symbolic model.
+
+   THE CONSTRUCTION (see cdh.pv header for the full narrative)
+   -----------------------------------------------------------
+   caller->callee hello: DK_A, ek_A_pub, ct_H = Encap(DK_B)->ss_H, cid
+   callee->caller reply: ct_R = Encap(DK_A)->ss_R, ct_E = Encap(ek_A)->ss_E, tau_B
+   caller->callee ack:   tau_A
+     H       = mkH(DK_A, DK_B, ek_A_pub, ct_H, ct_R, ct_E, cid)   (transcript)
+     k_conf_B, k_conf_A, k_session = HKDF(ss_H, ss_R [, ss_E], H, <info tag>)
+     tau_B = HMAC(k_conf_B, H)   (callee->caller, authenticates control of DK_B)
+     tau_A = HMAC(k_conf_A, H)   (caller->callee, authenticates control of DK_A)
+   ss_H authenticates the callee (only dk_B decapsulates ct_H); ss_R
+   authenticates the caller (only dk_A decapsulates ct_R). A Dolev-Yao third
+   party holding neither long-term secret cannot compute either confirmation
+   key, so neither HMAC is forgeable -- that insider-simulatable /
+   outsider-unforgeable gap is the mutual injective agreement proved here.
+
+   COMPUTATIONAL ASSUMPTIONS (all standard, from the default library)
+   -----------------------------------------------------------------
+   * X-Wing (ML-KEM-768 x X25519, SHA3 combiner) = IND-CCA2 KEM
+       macro IND_CCA2_KEM. Both long-term discovery keys DK_A, DK_B are the
+       same KEM; every honest key is used only via pkgen/decap (its secret
+       never escapes into a table), so the ind_cca2 transform applies to the
+       whole honest-key family at once and links each honest decapsulation to
+       the matching honest encapsulation.
+   * HKDF-SHA256 (Extract-then-Expand) = Random Oracle
+       macro ROM_hash_4; ONE keyed ROM Hd(ss_H, ss_R, H, label). The `label'
+       argument is the distinct HKDF info tag, so k_conf_B, k_conf_A and
+       k_session are three INDEPENDENT random outputs -- exactly the
+       "distinct info strings -> independent outputs" property of HKDF in the
+       ROM. A hash oracle hd_oracle is exposed to the adversary.
+   * HMAC-SHA256 = SUF-CMA deterministic MAC
+       macro SUF_CMA_det_mac; tau_B/tau_A are mac(k_conf_*, H).
+
+   PROPERTIES PROVED (exact verdicts; pinned in expected/cdh_cv.expected)
+   ---------------------------------------------------------------------
+     RESULT Proved secrecy of k_session
+     RESULT Proved forall ...; inj-event(CalleeAccept(dka,h)) ==> inj-event(CallerRun(dka,h))
+     RESULT Proved forall ...; inj-event(CallerAccept(dkb,h)) ==> inj-event(CalleeRun(dkb,h))
+   i.e. session-key secrecy and BOTH directions of injective agreement. The
+   two `event(...Accept...) ==> false' queries below are DELIBERATE
+   non-vacuity / reachability probes (the analogue of the ProVerif models'
+   expected-false "Sanity" queries): CryptoVerif reports them
+     RESULT Could not prove ... event(CalleeAccept(dka,h)) ==> false; ... event(CallerAccept(dkb,h)) ==> false
+   i.e. the accept events ARE reachable, so the honest run completes and the
+   authentication theorems are NOT vacuous. The gate pins all of these
+   (Proved AND Could-not-prove), so a regression in either direction fails.
+
+   THREAT MODEL / SCOPE
+   --------------------
+   * Active network attacker: roles communicate on public channels; the
+     adversary schedules/forges every message (Dolev-Yao control of the
+     network, computational crypto).
+   * Unbounded honest principals (Nprinc), each running unbounded caller and
+     callee sessions (Ncaller, Ncallee); the adversary picks each caller's
+     peer key (honest or its own). Caller-side guarantees / the secret are
+     asserted only against an honest peer (get honestpk) -- against a
+     dishonest peer the "callee" IS the adversary and no theorem is claimed.
+
+   WHAT IS DELIBERATELY NOT MODELED (and why that is sound here)
+   ------------------------------------------------------------
+   * FORWARD SECRECY / the ephemeral secret ss_E. ek_A_pub and ct_E ARE bound
+     into the transcript H (so the injective agreement is on the FULL
+     transcript and replay-freshness is faithful), but ss_E is scoped OUT of
+     the modeled key schedule. Rationale, in order:
+       (a) ss_E authenticates nothing (spec secret table -- its sole role is
+           forward secrecy); it is an extra INDEPENDENT input to the
+           key-derivation ROM, which can only ADD entropy. Proving secrecy +
+           authentication over the two authenticating secrets (ss_H, ss_R) is
+           therefore CONSERVATIVE: the real 3-secret schedule is at least as
+           strong.
+       (b) Forward secrecy itself is proved SYMBOLICALLY in cdh.pv (phase-1
+           leak of BOTH long-term secrets) and cdh_secrecy.pv (perfect /
+           either-half X-Wing secrecy over the true two-component KEM) --
+           stronger, primitive-level statements than a game-based FS claim.
+       (c) Mechanically, IND-CCA2-transforming the per-handshake EPHEMERAL KEM
+           key in CryptoVerif blows the game up (each ek_A is a fresh KEM key
+           used once, so its decapsulation oracle induces an
+           Ncaller x Ncallee ciphertext-matching search that does not
+           converge in usable time). ss_E is not load-bearing for (1)-(2), so
+           per standard practice it is scoped out rather than left to block
+           them. The non-vacuity probes above confirm the resulting model is
+           still a real (reachable) protocol.
+   * DENIABILITY stays in the symbolic model cdh_deniability.pv, whose perfect
+     / information-theoretic diff-equivalence (Real(A,B) ~ Sim(B)) is STRONGER
+     than any computational statement -- and simulation-based deniability is
+     not CryptoVerif's game-based wheelhouse. Not re-derived here on purpose.
+   * The X-Wing combiner's computational soundness, the outer DiscoveryBox
+     AEAD seal, SenderCert/PKI, and transcript-hash collision resistance
+     (SHA-256 is the injective tuple mkH) are assumed, as in the siblings.
+
+   HOW THE PROOF RUNS (the proof { } script below)
+   -----------------------------------------------
+     crypto ind_cca2(encaps) s  -- make ss_H, ss_R fresh & secret for honest
+                                   peers, linking each honest decapsulation to
+                                   the matching honest encapsulation;
+     crypto rom(Hd)             -- replace the HKDF ROM by random sampling +
+                                   lookup, so each honest session's
+                                   confirmation/session keys are fresh random;
+     crypto suf_cma(mac) *      -- a verifying tau then implies the honest peer
+                                   produced it (unforgeability), closing both
+                                   correspondences;
+     success.
+   Runs in well under a minute. `-lib' is unnecessary: the default library
+   already provides IND_CCA2_KEM, ROM_hash_N and SUF_CMA_det_mac.
+   ===================================================================== *)
+
+proof {
+  crypto ind_cca2(encaps) s;
+  crypto rom(Hd);
+  crypto suf_cma(mac) *;
+  success
+}
+
+(* --------------------------------------------------------------------
+   Type / primitive declarations
+   -------------------------------------------------------------------- *)
+
+(* X-Wing modeled as an IND-CCA2 KEM (default.cvl KEM section). *)
+type kem_seed   [large,fixed].
+type kempkey    [bounded].
+type kemskey    [bounded].
+type ciphertext.
+type kemsec     [fixed,large].
+type encaps_ret.
+
+proba Pkemcca.
+proba Pkemcoll.
+proba Pkemctxtcoll.
+
+expand IND_CCA2_KEM(kem_seed, kempkey, kemskey, kemsec, ciphertext, encaps_ret,
+                    kempkgen, kemskgen, encaps, kempair, decap, injbotkem,
+                    Pkemcca, Pkemcoll, Pkemctxtcoll).
+
+(* Transcript hash H = SHA-256(domain || DK_A || DK_B || ek_A_pub
+                                || ct_H || ct_R || ct_E || cid).
+   Modeled as a collision-resistant hash = injective tuple. *)
+type cid_t      [fixed,large].
+type thash.
+fun mkH(kempkey, kempkey, kempkey, ciphertext, ciphertext, ciphertext, cid_t): thash [data].
+
+(* HKDF Extract-then-Expand modeled as ONE random oracle over
+   (ss_H, ss_R, H, label). The label is the distinct HKDF info tag, so
+   k_conf_B, k_conf_A, k_session are three INDEPENDENT random outputs
+   (distinct labels never collide -> independent, exactly as distinct
+   info tags give under the ROM).
+
+   NOTE (forward-secrecy scoping): the real key schedule also folds in the
+   ephemeral secret ss_E = Encap(ek_A). ss_E authenticates nothing (see the
+   spec's secret table -- its ONLY role is forward secrecy); it merely adds
+   entropy to the PRK, so proving secrecy + injective authentication over
+   the two AUTHENTICATING secrets (ss_H, ss_R) is a conservative statement:
+   an extra independent KDF input can only strengthen those properties,
+   never weaken them. ek_A_pub and ct_E are still bound into the transcript
+   hash H below (so replay-freshness / transcript agreement are faithful).
+   Forward secrecy itself -- the property ss_E exists to provide -- is proved
+   symbolically (perfect / either-half secrecy) in cdh.pv & cdh_secrecy.pv,
+   which is stronger than a game-based FS statement would be here. See the
+   header block for the full rationale (IND-CCA2-transforming a per-handshake
+   ephemeral KEM key makes the CryptoVerif game blow up, and ss_E is not
+   load-bearing for the properties proved here). *)
+type hashkey    [fixed].
+type derkey     [fixed,large].     (* k_conf_A / k_conf_B / k_session *)
+type label_t    [fixed].
+const lblB: label_t.               (* "pixie:cdh:confirm-B:v1" *)
+const lblA: label_t.               (* "pixie:cdh:confirm-A:v1" *)
+const lblS: label_t.               (* "pixie:cdh:session:v1"   *)
+
+expand ROM_hash_4(hashkey, kemsec, kemsec, thash, label_t, derkey, Hd, hd_oracle, qHd).
+
+(* HMAC modeled as a SUF-CMA deterministic MAC over H, keyed by a
+   confirmation key (a derived-key = ROM output). *)
+type tag        [fixed,large].
+proba Pmac.
+expand SUF_CMA_det_mac(derkey, thash, tag, mac, checkmac, Pmac).
+
+(* --------------------------------------------------------------------
+   Channels, parameters, public-key registry
+   -------------------------------------------------------------------- *)
+
+param Nprinc, Ncaller, Ncallee.
+
+channel c_start, c_gen, c_caller1, c_caller2, c_callee1, c_callee2.
+
+(* Registry of honest principals' PUBLIC discovery keys only.
+   (The secret stays in the principal's scope so the KEM secret never
+   escapes into a table -- a prerequisite for the IND-CCA2 transform.) *)
+table honestpk(kempkey).
+
+(* --------------------------------------------------------------------
+   Security events
+   -------------------------------------------------------------------- *)
+
+event CalleeRun   (kempkey, thash).   (* callee (id DK_B) emitted tau_B for H *)
+event CallerAccept(kempkey, thash).   (* caller verified tau_B from callee DK_B on H *)
+event CallerRun   (kempkey, thash).   (* caller (id DK_A) emitted tau_A for H *)
+event CalleeAccept(kempkey, thash).   (* callee verified tau_A from caller DK_A on H *)
+
+(* Injective mutual authentication. *)
+query dkb: kempkey, h: thash;
+      inj-event(CallerAccept(dkb, h)) ==> inj-event(CalleeRun(dkb, h)).
+query dka: kempkey, h: thash;
+      inj-event(CalleeAccept(dka, h)) ==> inj-event(CallerRun(dka, h)).
+
+(* Session-key secrecy. *)
+query secret k_session.
+
+(* Non-vacuity / reachability probes (analogue of the ProVerif models'
+   expected-false "Sanity" queries). These MUST be reported "Could not prove"
+   by CryptoVerif: that means the accept events are REACHABLE, i.e. the honest
+   run completes and the injective-agreement theorems above are not vacuous.
+   If the model ever went vacuous, these would flip to "Proved" and the gate
+   (which pins the exact verdicts) would fail. *)
+query dkb: kempkey, h: thash; event(CallerAccept(dkb, h)) ==> false.
+query dka: kempkey, h: thash; event(CalleeAccept(dka, h)) ==> false.
+
+(* --------------------------------------------------------------------
+   Caller role (initiator, identity DK_A, peer DK_B adversary-chosen)
+   -------------------------------------------------------------------- *)
+
+let CallerRole(hk: hashkey, dka: kempkey, ska: kemskey) =
+    in(c_caller1, dkb: kempkey);                       (* peer pubkey, adversary-chosen *)
+    new es: kem_seed;                                  (* fresh ephemeral ek_A (freshness for injectivity) *)
+    let ekpub = kempkgen(es) in
+    new cid: cid_t;
+    let kempair(ssH: kemsec, ctH: ciphertext) = encaps(dkb) in   (* encap to DK_B -> ss_H *)
+    out(c_caller1, (dka, dkb, ekpub, ctH, cid));       (* hello *)
+    in(c_caller2, (ctR: ciphertext, ctE: ciphertext, tauB: tag));(* reply *)
+    let injbotkem(ssR: kemsec) = decap(ctR, ska) in
+    (* ct_E (the ephemeral encapsulation) is bound into H; its shared secret
+       ss_E (forward secrecy only) is scoped out of the key schedule -- see
+       the ROM note above. *)
+    let h: thash = mkH(dka, dkb, ekpub, ctH, ctR, ctE, cid) in
+    let kcB: derkey = Hd(hk, ssH, ssR, h, lblB) in
+    if checkmac(h, kcB, tauB) then                     (* caller authenticates callee *)
+    let kcA: derkey = Hd(hk, ssH, ssR, h, lblA) in
+    let tauA: tag = mac(h, kcA) in
+    event CallerRun(dka, h);
+    (* The caller-side guarantees are asserted only for an honest peer. *)
+    get honestpk(=dkb) in
+    (
+        event CallerAccept(dkb, h);
+        let k_session: derkey = Hd(hk, ssH, ssR, h, lblS) in
+        out(c_caller2, tauA)
+    )
+    else
+        out(c_caller2, tauA).
+
+(* --------------------------------------------------------------------
+   Callee role (responder, identity DK_B, peer DK_A adversary-chosen)
+   -------------------------------------------------------------------- *)
+
+let CalleeRole(hk: hashkey, dkb: kempkey, skb: kemskey) =
+    in(c_callee1, (dka: kempkey, ekpub: kempkey, ctH: ciphertext, cid: cid_t));  (* hello *)
+    let injbotkem(ssH: kemsec) = decap(ctH, skb) in
+    let kempair(ssR: kemsec, ctR: ciphertext) = encaps(dka) in    (* encap to DK_A -> ss_R *)
+    (* ct_E = encapsulation to the caller's ephemeral ek_A: produced and bound
+       into H for transcript fidelity/freshness; its secret ss_E (forward
+       secrecy only) is scoped out of the key schedule -- see the ROM note. *)
+    let kempair(ssE: kemsec, ctE: ciphertext) = encaps(ekpub) in
+    let h: thash = mkH(dka, dkb, ekpub, ctH, ctR, ctE, cid) in
+    let kcB: derkey = Hd(hk, ssH, ssR, h, lblB) in
+    let tauB: tag = mac(h, kcB) in
+    event CalleeRun(dkb, h);
+    out(c_callee1, (ctR, ctE, tauB));                 (* reply *)
+    in(c_callee2, tauA: tag);                          (* ack *)
+    let kcA: derkey = Hd(hk, ssH, ssR, h, lblA) in
+    if checkmac(h, kcA, tauA) then                     (* callee authenticates caller *)
+    get honestpk(=dka) in                              (* only if caller is honest *)
+        event CalleeAccept(dka, h).
+
+(* --------------------------------------------------------------------
+   Principal: one long-term discovery X-Wing key, many sessions
+   -------------------------------------------------------------------- *)
+
+let principal(hk: hashkey) =
+    in(c_gen, ());
+    new s: kem_seed;
+    let pk = kempkgen(s) in
+    let sk = kemskgen(s) in
+    insert honestpk(pk);
+    out(c_gen, pk);
+    (   (! iC <= Ncaller CallerRole(hk, pk, sk))
+      | (! iR <= Ncallee CalleeRole(hk, pk, sk)) ).
+
+(* --------------------------------------------------------------------
+   Main
+   -------------------------------------------------------------------- *)
+
+process
+    in(c_start, ());
+    new hk: hashkey;
+    out(c_start, ());
+    (
+        (! iP <= Nprinc principal(hk))
+      | hd_oracle(hk)
+    )

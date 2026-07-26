@@ -1,0 +1,3 @@
+RESULT event(SelfAuthoredAccept(h_4,leaf_2)) ==> event(DeviceAuthored(h_4,leaf_2)) is true.
+RESULT event(WeakSelfAccept(h_4,leaf_2)) ==> event(DeviceAuthoredW(h_4,leaf_2)) is false.
+RESULT not event(SelfAuthoredAccept(h_4,leaf_2)) is false.

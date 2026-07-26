@@ -1,0 +1,10 @@
+RESULT not attacker(sA[]) is true.
+RESULT not attacker(sB[]) is true.
+RESULT not attacker(sC[]) is true.
+RESULT not attacker(sD[]) is true.
+RESULT event(OpenedE(cx,cm,k_11)) ==> event(SealedE(cx,cm,k_11)) is true.
+RESULT not event(SanityA) is false.
+RESULT not event(SanityB) is false.
+RESULT not event(SanityC) is false.
+RESULT not event(SanityD) is false.
+RESULT not event(SanityE) is false.

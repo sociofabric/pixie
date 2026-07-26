@@ -1,0 +1,117 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate
+   Model: Envelope HEADER PRIVACY (header encryption, PQ §4F)
+   Observational equivalence — the relay cannot tell the precise KIND
+   of a sealed message apart within one wake_class.
+   Spec of record: protocol/envelope.cddl (v3), which is authoritative for
+   the wire and for the wake_class enumeration modelled here.
+   =====================================================================
+
+   WHY THIS FILE EXISTS SEPARATELY (the discovery_box_anonymity.pv discipline)
+   --------------------------------------------------------------------------
+   ProVerif proves diff-equivalence on a biprocess (choice[...]) in its own
+   run; an equivalence run does not mix with the authenticity correspondence
+   queries of sealed_sender_envelope.pv (which proves the SIGNATURE binding
+   over the header, now over wake_class). This file proves the *privacy* half
+   that v3 header encryption adds — the counterpart to sealed_sender_envelope
+   .pv's *authenticity* half.
+
+   WHAT V3 CHANGED (header encryption)
+   -----------------------------------
+   Before v3 the outer envelope carried the precise 27-value `type_tag`, so the
+   relay learned the exact kind of every message (reaction vs post vs a huddle
+   turn vs a group event vs a device-list update vs a sync delta ...). v3 moves
+   the precise kind INTO the (forward-secret, libsignal-sealed) inner payload and
+   exposes only a coarse 6-value `wake_class` — the irreducible set the relay
+   needs to route + wake (voip / alert / sync / ack / call_tail / silent). This
+   is the MLS "PrivateMessage" / TLS-ECH analog for our sealed-sender envelope:
+   the content-type is hidden from the delivery service.
+
+   THE PROPERTY (maps to: metadata privacy)
+   ----------------------------------------
+   Two messages whose precise kinds project to the SAME wake_class (e.g. a post
+   and a huddle turn and a group event — all `silent`; or a call answer and an
+   ICE candidate — both `call_tail`) are INDISTINGUISHABLE to the relay. The
+   attacker (relay) supplies the two candidate inner payloads mA, mB (it may
+   choose anything — the strongest game); the honest sender seals choice[mA, mB]
+   under the recipient's libsignal session key and emits the outer envelope with
+   the SAME wake_class on both sides (that is the precondition: same projection).
+   ProVerif proving the biprocess equivalent = the relay-observable transcript
+   — the coarse wake_class plus the sealed body — leaks nothing about which
+   inner payload (hence which precise kind) is inside.
+
+   The equivalence rests on the seal's confidentiality: the precise kind lives
+   only inside the AEAD ciphertext (the libsignal double-ratchet body, forward-
+   secret), so the sole kind-dependent wire bytes are under the seal. That is
+   the same structural argument as discovery_box_anonymity.pv (sender identity
+   is under the AEAD), applied to the message KIND.
+
+   SCOPE — honest about what this does NOT prove
+   ---------------------------------------------
+   - ACROSS wake_class: two kinds with DIFFERENT wake_classes (a message vs a
+     call-offer) are deliberately NOT hidden — the relay legitimately needs the
+     coarse class to pick a VoIP vs banner vs silent wake. Header encryption
+     shrinks the leak from 27 kinds to 6 classes; it does not remove it. The
+     precondition of this model (same wake_class emitted on both sides) is
+     exactly that boundary.
+   - The `to` routing address, `cert_id`, and traffic analysis (timing, sizes,
+     IPs) are out of scope of any symbolic model — `to`/`cert_id` are identical
+     on both sides here (they don't depend on the kind); the cert_id
+     unlinkability + oblivious `to` delivery are separate residuals, deferred
+     to the transport and trusted-execution tracks.
+   - The recipient acks with a CONSTANT: if the APPLICATION reacts to kind A vs
+     B observably differently after opening, that is an app-layer leak outside
+     the envelope contract.
+
+   EXPECTED VERDICT: "Observational equivalence is true".
+   ===================================================================== *)
+
+free net: channel.
+
+(* ---------- Crypto theory ----------
+   The libsignal-sealed inner payload modeled as an AEAD under a key held only
+   by the sender + recipient (the ratchet session key) — the relay never has it.
+   Confidentiality is the message-recovering `adec` destructor: without the key
+   the plaintext (the precise kind) is unrecoverable. *)
+type key.
+type nonce.
+
+fun aead(key, nonce, bitstring): bitstring.
+reduc forall k: key, n: nonce, m: bitstring; adec(k, n, aead(k, n, m)) = m.
+
+(* The coarse wake_class the relay sees. A CONSTANT here: the two candidate
+   kinds share it (the model's precondition — same projection). The other
+   relay-visible outer fields (to, created_at, ttl, cert_id, token) do not
+   depend on the kind, so they are identical on both sides and omitted. *)
+const wclass: bitstring.
+
+(* Constant ack: the recipient's observable behaviour on a successful open is
+   identical whatever the sealed kind was. *)
+const ack: bitstring.
+
+(* ---------- The biprocess ---------- *)
+
+process
+  (* The sender+recipient libsignal session key — never handed to the network. *)
+  new kSR: key;
+  (
+    (* Honest sender: seals the attacker-chosen inner payload mA (left system)
+       or mB (right system) — two precise kinds sharing wake_class `wclass` —
+       and emits the relay-observable envelope: the SAME coarse wake_class on
+       both sides, plus the sealed body. Fresh nonce per message. *)
+    ! (
+      in(net, (mA: bitstring, mB: bitstring));
+      new n: nonce;
+      out(net, (wclass, n, aead(kSR, n, choice[mA, mB])))
+    )
+  |
+    (* Honest recipient: opens anything the network delivers, acks with a
+       constant — so the equivalence holds even against a decryption "oracle",
+       not just passive transcripts (the discovery_box_anonymity discipline). *)
+    ! (
+      in(net, (wc: bitstring, n: nonce, c: bitstring));
+      let pt = adec(kSR, n, c) in
+      out(net, ack)
+    )
+  )

@@ -1,0 +1,272 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate
+   Model: DEVICE-AUTHORIZATION CHAIN — the CONTACT-side acceptance gate
+   (author ∈ prev-roster; the "device authorizes device" rule)
+   (spec of record: articles/device-authorization-head-hash-e2ee-chain.md
+    §4.4 "Contact verification"; protocol/key-transparency.md §6)
+   =====================================================================
+
+   WHY A SEPARATE FILE (the kt_ledger.pv / kt_identity.pv sibling discipline)
+   -------------------------------------------------------------------------
+   kt_identity.pv proves the account-key WRITE gate (only the hybrid
+   account-key holder can advance a namespace-I version).  kt_ledger.pv
+   proves the OWNER's self-monitor READ-BACK gate (which log versions a
+   device recognizes as self-authored).  This file proves the third,
+   orthogonal gate — the one a CONTACT runs before it will encrypt to a
+   peer's device: when may the contact accept a device into the peer's
+   AUTHORIZED ROSTER?
+
+   THE PROBLEM (what the chain buys over the §14 account cross-signature)
+   ---------------------------------------------------------------------
+   Before the chain, a contact trusted a device on a §14 DeviceCrossSig: an
+   ACCOUNT-key signature over `device_pubkey → user_id_hash`.  That closes
+   roster poisoning by the relay, but it rests entirely on the account
+   signing key: an attacker who STEALS that key can forge a cross-sig for a
+   rogue device and the contact would encrypt to it.  The device-
+   authorization chain adds a second, independent rule the stolen account
+   key cannot satisfy:
+
+       a device is added to the roster only by a chain link SIGNED BY A
+       DEVICE ALREADY IN THE ROSTER (author ∈ prev-roster), rooted at an
+       account-blessed genesis.
+
+   So extending the roster needs an ENROLLED DEVICE secret, not just the
+   account key.  That is the ELEKTRA-style "device authorizes device"
+   property, and it is exactly what this model proves.
+
+   WHAT THIS MODELS (independent keys, message-recovering signatures)
+   -----------------------------------------------------------------
+   The roster root is the honest enrolled founder device A, PINNED here —
+   in reality the contact learns the real root by BINDING the chain head to
+   the KT-logged `chain_head` for the peer's handle (kt_identity.pv's hybrid
+   publish gate + kt_ledger.pv's self-monitor are what make that head the
+   real chain's head; a stolen account key that forges a *fresh* genesis
+   must LOG its head, which is public and self-monitor-caught — see the
+   head-binding note below).  Given that honest root, we ask whether an
+   attacker who has STOLEN THE ACCOUNT KEY (modeled by leaking the account
+   secret to the Dolev-Yao attacker) can get the contact to accept a rogue
+   device via a chain ADD.
+
+       event(ContactAcceptsAdd(H, d)) ==> event(EnrolledAuthoredAdd(H, d))
+
+   every device the contact accepts through an ADD was added by an honest
+   enrolled device — the account-key thief, lacking any enrolled device
+   secret, cannot forge the add.
+
+   THE ACCOUNT CROSS-SIG IS INSUFFICIENT (the negative control)
+   -----------------------------------------------------------
+   Scenario W is the pre-chain §14 verifier: it accepts a device on an
+   ACCOUNT-key cross-signature alone (no author-∈-prev-roster check).  With
+   the account key leaked, the attacker forges a cross-sig for a rogue
+   device and W accepts it with no enrolled-device authorship — EXPECT
+   false.  This is what gives the (auth) true result its teeth (the
+   kt_ledger.pv WeakSelfAccept / kt_identity.pv W discipline): requiring a
+   DEVICE signature by an already-enrolled device is exactly what survives
+   account-key theft.
+
+   HEAD-BINDING (why the honest root is the pinned one — stated honestly)
+   ---------------------------------------------------------------------
+   A stolen account key CAN forge a *fresh* genesis (founder = attacker
+   device) that verifies under the pinned account key.  What stops the
+   contact from adopting it is HEAD-BINDING: the contact accepts a chain
+   only when its tip hash equals the KT-logged `chain_head` for the peer's
+   handle, and advancing that logged head is (a) monotonic-versioned and
+   (b) a hybrid account-key publish — so a fresh forged chain either fails
+   the head bind (its head isn't logged) or, if the thief DOES log it, is a
+   public, monotonic, self-monitor-caught event on the victim's handle
+   (kt_identity.pv + kt_ledger.pv).  This model therefore pins the honest
+   root (as kt_ledger.pv pins the enrolled device key and cites the sealed
+   transport) and proves the residual, novel property: GIVEN the honest
+   root, the roster cannot be extended without an enrolled device key.
+
+   WHAT THIS DELIBERATELY DOES *NOT* MODEL
+   ---------------------------------------
+   * The head-binding / fresh-genesis defense itself — kt_identity.pv (write
+     gate) + kt_ledger.pv (self-monitor) territory, cited above; here the
+     honest root is pinned.
+   * The transitive multi-hop roster growth (A adds B, then B adds C) — the
+     one-hop argument is inductive: each hop's add is gated on the author
+     being in the (already-honest) prev roster.  Modeling one hop keeps the
+     correspondence single-message, as the siblings do.
+   * akd aZKS/VRF/Merkle-trie soundness and STH chaining — kt.pv territory.
+   * Symbolic, not computational: Ed25519 / account sig are perfect message-
+     recovering signatures (no forgery destructor), the right model for a
+     device-authentication gate (same framing as kt_ledger.pv / kt_identity.pv).
+
+   POST-QUANTUM NOTE
+   -----------------
+   The chain's per-link device signature is CLASSICAL Ed25519 (the envelope
+   key); this file proves the classical device-authentication layer.  PQ
+   soundness of the surrounding gates does not rest on it: the KT version
+   itself needs the hybrid account-key publish (kt_identity.pv, ML-DSA-65),
+   and a chain link only reaches a contact inside the X-Wing sealed device_list
+   (discovery_box_xwing.pv).  A quantum attacker could forge the Ed25519 link
+   in the abstract yet still cannot mint the hybrid-authorized logged head.
+
+   SCENARIO LAYOUT (independent keys per scenario)
+   -----------------------------------------------
+     M : honest enrolled founder A (PINNED root) authors roster ADDs; the
+         contact accepts an add ONLY via a device signature under an
+         already-enrolled device key.  The account secret is LEAKED to the
+         attacker (theft).  Carries the authorization proof + reachability.
+     W : NEGATIVE CONTROL — the §14 verifier accepts a device on an ACCOUNT
+         cross-signature alone.  With the account key stolen, it accepts a
+         rogue device.  EXPECT false.
+   ===================================================================== *)
+
+set traceDisplay = long.
+
+free net: channel.
+
+(* ---------- Types ---------- *)
+type ask.       (* account signing PRIVATE key (genesis blessing + §14 cross-sig) *)
+type apk.       (* account signing PUBLIC key = the pinned account root           *)
+type dsk.       (* Ed25519 device ENVELOPE private key (chain-link author)         *)
+type dpk.       (* device envelope public key = devicePubkey (a roster member)     *)
+type handle_t.  (* account_kt_handle — a random 32-byte value (§2)                *)
+
+(* ---------- Message-recovering signatures --------------------------------
+   verify yields the signed message iff the signature is valid under the
+   public key — a perfect signature, no forgery destructor, unforgeable
+   without the secret. *)
+fun apk_of(ask): apk.
+fun asign(ask, bitstring): bitstring.
+reduc forall k: ask, m: bitstring; averify(asign(k, m), apk_of(k)) = m.
+
+fun dpk_of(dsk): dpk.
+fun dsign(dsk, bitstring): bitstring.
+reduc forall k: dsk, m: bitstring; dverify(dsign(k, m), dpk_of(k)) = m.
+
+(* ---------- Domain tags (hardcoded, folded into the signed content) -------
+   Not negotiated: the honest signer always signs with the tag and the
+   verifier pattern-matches it, so a signature made for one preimage can
+   never be spliced onto a different one (cross-protocol splice defense —
+   the kt_ledger.pv `=kt_ledger_v1` discipline). *)
+const kt_genesis_v1:  bitstring.   (* genesis blessing preimage tag           *)
+const kt_add_v1:      bitstring.   (* member-add chain-link preimage tag      *)
+const kt_crosssig_v1: bitstring.   (* §14 account DeviceCrossSig preimage tag *)
+
+(* A rogue device the honest owner's devices never authored — the negative
+   control (W) witnesses an accepted-but-unauthored device with it. *)
+free rogueDev: dpk.
+
+(* =====================================================================
+   EVENTS  (handle carried so the correspondence is per-handle).
+   ===================================================================== *)
+(* -- Scenario M (chain gate: author ∈ prev-roster) -- *)
+event EnrolledAuthoredAdd(handle_t, dpk).   (* an honest enrolled device signed a roster ADD of dpk *)
+event ContactAcceptsAdd(handle_t, dpk).     (* the contact accepted dpk into the roster via a chain ADD *)
+
+(* -- Scenario W (negative control: §14 account cross-sig alone) -- *)
+event EnrolledAuthoredAddW(handle_t, dpk).  (* W-world honest enrolled authorships (none for rogueDev) *)
+event WeakAcceptsDevice(handle_t, dpk).     (* the §14-only verifier's acceptance *)
+
+(* =====================================================================
+   QUERIES
+   ===================================================================== *)
+
+(* ---- (auth) DEVICE-AUTHORIZATION SOUNDNESS — the §4.4 claim ------------
+   THREAT: an attacker who has STOLEN the account signing key (leaked to the
+   DY attacker below) tries to get the contact to accept a rogue device into
+   the peer's authorized roster.  The attacker holds NO enrolled device
+   secret.
+   CLAIM: the contact accepts a device via an ADD only through a chain link
+   whose signature verifies under an ALREADY-ENROLLED device key; the thief
+   cannot forge one, so every accepted add was authored by an honest
+   enrolled device.
+   EXPECT: true. *)
+query h: handle_t, d: dpk;
+  event(ContactAcceptsAdd(h, d)) ==> event(EnrolledAuthoredAdd(h, d)).
+
+(* ---- (weak) NEGATIVE CONTROL — the account cross-sig is INSUFFICIENT ----
+   The §14 verifier accepts a device on an account cross-signature alone.
+   With the account key stolen, the attacker forges a cross-sig for rogueDev
+   and it is accepted with no enrolled-device authorship.  This asks the
+   (auth) question of the §14-only verifier and it MUST FAIL — proving the
+   author-∈-prev-roster device check is what survives account-key theft.
+   EXPECT: false. *)
+query h: handle_t, d: dpk;
+  event(WeakAcceptsDevice(h, d)) ==> event(EnrolledAuthoredAddW(h, d)).
+
+(* ---- Sanity / liveness — honest acceptance is REACHABLE ----------------
+   Guards against a vacuously-true (auth).  EXPECT: REACHABLE
+   (ProVerif reports "not event(..) is false"). *)
+query h: handle_t, d: dpk; event(ContactAcceptsAdd(h, d)).
+
+(* =====================================================================
+   PROCESSES
+   ===================================================================== *)
+
+(* -- Scenario M: honest enrolled founder A — the ADD author ---------------
+   A is the pinned roster root (its device pubkey is public/pinned; in
+   reality established by head-binding the chain to the KT log).  It authors
+   a roster ADD of an attacker-scheduled device `newDev` (strongest framing:
+   the app adds whatever device it is told, so the honest author covers every
+   add the DY attacker can request).  The signed link is emitted for the
+   attacker to read/replay. *)
+let FounderM(aSecret: dsk, h: handle_t) =
+  ! (
+    in(net, newDev: dpk);
+    let link = (kt_add_v1, h, newDev) in
+    event EnrolledAuthoredAdd(h, newDev);
+    out(net, dsign(aSecret, link))
+  ).
+
+(* -- Scenario M: the CONTACT's chain acceptance gate (§4.4) ---------------
+   The roster root is the pinned founder pubkey `aPub`.  Presented (by the DY
+   attacker) a claimed chain ADD, the contact accepts the added device ONLY
+   if the link signature verifies under the enrolled root key AND the
+   recovered content re-states the add tag + this handle (the `=`-patterns,
+   so a signature for any other preimage cannot be spliced).  Account-key
+   possession is irrelevant here — the check is on a DEVICE key. *)
+let ContactM(aPub: dpk, h: handle_t) =
+  ! (
+    in(net, sig: bitstring);
+    let (=kt_add_v1, =h, addedDev: dpk) = dverify(sig, aPub) in
+    event ContactAcceptsAdd(h, addedDev)
+  ).
+
+(* -- Scenario W: honest enrolled founder (independent key) ---------------- *)
+let FounderW(aSecret: dsk, h: handle_t) =
+  ! (
+    in(net, newDev: dpk);
+    event EnrolledAuthoredAddW(h, newDev);
+    out(net, dsign(aSecret, (kt_add_v1, h, newDev)))
+  ).
+
+(* -- Scenario W: the §14-ONLY verifier — accepts on an ACCOUNT cross-sig ---
+   Models the pre-chain behaviour: a device is trusted on an account-key
+   DeviceCrossSig alone.  The attacker, holding the leaked account key,
+   forges `asign(account, (kt_crosssig_v1, h, rogueDev))` and it is accepted
+   with no enrolled-device authorship. *)
+let VerifierW(acctPub: apk, h: handle_t) =
+  ! (
+    in(net, csig: bitstring);
+    let (=kt_crosssig_v1, =h, dev: dpk) = averify(csig, acctPub) in
+    event WeakAcceptsDevice(h, dev)
+  ).
+
+(* =====================================================================
+   MAIN — independent keys/handles per scenario so nothing bleeds.
+   The account SECRET is leaked in BOTH scenarios (account-key theft): the
+   (auth) property must hold DESPITE it; the (weak) control is broken BY it.
+   ===================================================================== *)
+process
+  (* Scenario M — chain gate, account key stolen *)
+  new aM: dsk;                     (* honest enrolled founder device secret *)
+  new acctM: ask;                  (* account signing key ... *)
+  new hM: handle_t;
+  let aMpub = dpk_of(aM) in
+  out(net, aMpub);                 (* founder pubkey is public / pinned root *)
+  out(net, asign(acctM, (kt_genesis_v1, hM, aMpub)));  (* genesis blessing (public) *)
+  out(net, acctM);                 (* ... STOLEN: leak the account secret to the attacker *)
+  ( FounderM(aM, hM) | ContactM(aMpub, hM) )
+  |
+  (* Scenario W — §14-only verifier, account key stolen (negative control) *)
+  new aW: dsk;
+  new acctW: ask;
+  new hW: handle_t;
+  out(net, dpk_of(aW));
+  out(net, acctW);                 (* STOLEN account secret *)
+  ( FounderW(aW, hW) | VerifierW(apk_of(acctW), hW) )

@@ -1,0 +1,374 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (slice S7)
+   Model 1: Anonymous sealed box v2 ("DiscoveryBox") over X-Wing
+   =====================================================================
+
+   THE CONSTRUCTION (fixed contract, in implementation now)
+   --------------------------------------------------------
+   Recipient publishes an X-Wing public key.  X-Wing (CFRG
+   draft-connolly-cfrg-xwing) is the hybrid KEM ML-KEM-768 + X25519;
+   its combiner is
+
+       SHA3-256( ss_M || ss_X || ct_X || pk_X || label )
+
+   i.e. it explicitly binds the X25519 ciphertext and the recipient's
+   X25519 public key; the ML-KEM ciphertext ct_M is bound implicitly
+   by ML-KEM's FO transform.
+
+   Sender:
+       (ss, xwing_ct) = XWing.Encapsulate(pk_recipient)
+       key            = HKDF-SHA256(ikm = ss, salt = empty, info = domain_tag)
+       box            = ChaCha20-Poly1305(key, nonce, plaintext)
+       wire           = xwing_ct || nonce || box
+
+   Domain tags: "pixie:discovery-hello:v2", "pixie:push-token:v2".
+
+   The box is deliberately ANONYMOUS at the transport layer: no sender
+   identity or signature outside the plaintext (sender authenticity is
+   a SenderCert INSIDE the plaintext — see sealed_sender_envelope.pv).
+   There is NO classical mode and NO negotiation: the wire format only
+   parses as X-Wing, so downgrade is structurally impossible — which is
+   why this file contains no "negotiation" process at all.  What we CAN
+   and DO check here is that neither half of the hybrid alone is
+   load-bearing (queries B and C).
+
+   HOW X-WING IS MODELED
+   ---------------------
+   Abstractly, as TWO parallel KEMs whose secrets are combined — that
+   is the whole point of a hybrid:
+     - a DH-shaped one (X25519):  ct_X = g^e, ss_X = (g^r)^e = (g^e)^r
+     - a KEM-shaped one (ML-KEM): ct_M = Enc(pk_M; rand), ss_M = f(pk_M, rand)
+   The combiner is a free hash-shaped function of (ss_M, ss_X, ct_X,
+   pk_X) — mirroring the real combiner's inputs (the fixed label is
+   baked into the function symbol).
+
+   WHAT THE SYMBOLIC MODEL CANNOT SEE (be honest — see also README.md)
+   -------------------------------------------------------------------
+   - Computational soundness of the combiner (that SHA3-256 of the
+     concatenation is a KDF-secure combiner) — that is X-Wing's own
+     computational proof, not re-proven here.
+   - Real-world non-injectivity of X25519 (low-order points give
+     colliding ss_X for different ct_X).  Symbolically, xdh(sk, ct) is
+     automatically injective in ct, so ciphertext binding (query E)
+     holds "for free"; the real construction needs ct_X || pk_X inside
+     the combiner for exactly this reason, and we model those inputs,
+     but the symbolic model cannot demonstrate their necessity.
+   - Side channels, nonce misuse, implementation bugs.
+
+   SCENARIO LAYOUT
+   ---------------
+   One file, five disjoint scenarios (A..E), each with its OWN
+   recipient key pair and its OWN secret payload, composed in parallel.
+   Per-scenario keys mean the deliberate key leaks in scenarios B and C
+   cannot contaminate the other scenarios' queries — this is what lets
+   one ProVerif run carry mutually-exclusive break assumptions.
+
+     A: baseline secrecy, no breaks
+     B: X25519 broken  (attacker gets the recipient's X25519 private key)
+     C: ML-KEM broken  (attacker gets the recipient's ML-KEM private key)
+     D: domain-tag separation (hello box vs push-token opener)
+     E: ciphertext binding (no mix-and-match of xwing_ct across sessions)
+
+   Query (e) of the slice — sender anonymity via observational
+   equivalence — lives in discovery_box_anonymity.pv, because ProVerif
+   proves diff-equivalence on a biprocess and does not mix that with
+   the correspondence/secrecy queries in this file (one run proves one
+   kind of property).
+   ===================================================================== *)
+
+(* The public network: the attacker is an active Dolev-Yao adversary —
+   it reads, drops, reorders, rewrites and injects every message. *)
+free net: channel.
+
+(* ---------- Types ---------- *)
+type xsk.    (* X25519 private scalar *)
+type xpk.    (* X25519 public value (group element) — also the classical
+                half of xwing_ct, since encapsulation is ephemeral DH *)
+type msk.    (* ML-KEM-768 decapsulation (private) key *)
+type mpk.    (* ML-KEM-768 encapsulation (public) key *)
+type mrand.  (* ML-KEM encapsulation randomness *)
+type mct.    (* ML-KEM ciphertext *)
+type ss.     (* KEM / combiner shared secrets *)
+type key.    (* symmetric AEAD key *)
+type nonce.  (* AEAD nonce (travels in clear on the wire) *)
+type tag.    (* HKDF domain-separation tag *)
+
+(* ---------- X25519 half (DH-shaped KEM) ---------- *)
+fun xpub(xsk): xpk.
+fun xdh(xsk, xpk): ss.
+(* commutativity: the sender computes xdh(e, g^r), the recipient
+   computes xdh(r, g^e) — same secret. *)
+equation forall a: xsk, b: xsk; xdh(a, xpub(b)) = xdh(b, xpub(a)).
+
+(* ---------- ML-KEM-768 half (KEM-shaped) ---------- *)
+fun mpub(msk): mpk.
+fun mencap(mpk, mrand): mct.   (* ciphertext *)
+fun mss(mpk, mrand): ss.       (* shared secret, as the sender derives it *)
+(* Decapsulation succeeds exactly on honestly-encapsulated ciphertexts
+   for the matching key.  (Real ML-KEM implicitly rejects with a random
+   key; symbolically, rejection = destructor failure, which is safe for
+   every property queried here.) *)
+reduc forall k: msk, r: mrand; mdecap(k, mencap(mpub(k), r)) = mss(mpub(k), r).
+
+(* ---------- X-Wing combiner ----------
+   SHA3-256(ss_M || ss_X || ct_X || pk_X || label), modeled as a free
+   one-way function of exactly those inputs (the constant label is
+   folded into the function symbol).  ct_M is NOT an input — faithful
+   to the X-Wing spec, which relies on ML-KEM's FO transform to bind
+   ct_M (symbolically mdecap already ties ss_M to ct_M). *)
+fun combine(ss, ss, xpk, xpk): ss.
+
+(* ---------- HKDF-SHA256(ikm = ss, salt = empty, info = domain_tag) ---------- *)
+fun hkdf(ss, tag): key.
+
+(* ---------- ChaCha20-Poly1305 AEAD ---------- *)
+fun aead(key, nonce, bitstring): bitstring.
+reduc forall k: key, n: nonce, m: bitstring; adec(k, n, aead(k, n, m)) = m.
+
+(* ---------- Domain tags (public constants — the attacker knows them) ---------- *)
+const tag_hello: tag.   (* "pixie:discovery-hello:v2" *)
+const tag_push:  tag.   (* "pixie:push-token:v2"      *)
+
+(* ---------- Per-scenario secret payloads ---------- *)
+free sA, sB, sC, sD, sE: bitstring [private].
+
+(* ---------- Events ---------- *)
+(* Binding scenario (E): what full xwing_ct = (ct_X, ct_M) a box was
+   sealed / opened under, and the AEAD key both sides derived. *)
+event SealedE(xpk, mct, key).
+event OpenedE(xpk, mct, key).
+(* Sanity (liveness) events: prove the honest protocol actually runs
+   end-to-end in each scenario, so the secrecy results are not vacuous
+   truths about a dead process. *)
+event SanityA.
+event SanityB.
+event SanityC.
+event SanityD.
+event SanityE.
+
+(* =====================================================================
+   QUERIES
+   ===================================================================== *)
+
+(* ---- (a) BASELINE SECRECY -------------------------------------------
+   WHY: the minimum bar for a sealed box — an active network attacker
+   without the recipient's private keys learns nothing of the payload.
+   EXPECT: true. *)
+query attacker(sA).
+
+(* ---- (b) HNDL / X25519 (classically) BROKEN -------------------------
+   WHY: Harvest-Now-Decrypt-Later is the reason this box is hybrid at
+   all.  We model a FULL X25519 break by simply handing the attacker
+   the recipient's X25519 private key from time zero (out(net, xskB)
+   below).  This strictly dominates both the "breakdh oracle" trick
+   (compute any ss_X from public ct_X and pk_X — the leaked key gives
+   exactly that, for every session with this recipient) and the
+   phase-1/HNDL variant (record now, break later): an attacker holding
+   the classical key DURING the protocol can do everything a
+   later-break attacker can.  Secrecy must rest entirely on the ML-KEM
+   half flowing into the combiner.
+   EXPECT: true. *)
+query attacker(sB).
+
+(* ---- (c) ML-KEM BROKEN (symmetric hedge) -----------------------------
+   WHY: ML-KEM is young; a cryptanalytic break (or an implementation
+   flaw à la Kyber "hertzbleed"-class bugs) must not strand users.  We
+   hand the attacker the recipient's ML-KEM decapsulation key
+   (out(net, mskC) below), i.e. it can decapsulate every ct_M for this
+   recipient.  Secrecy must rest entirely on the X25519 half.
+   EXPECT: true. *)
+query attacker(sC).
+
+(* ---- (d-1) DOMAIN-TAG SEPARATION / NO CROSS-MODE CONFUSION ----------
+   WHY: the same X-Wing recipient key seals discovery hellos AND push
+   tokens.  A box sealed for one purpose must be useless smuggled into
+   the opener for the other — otherwise a relay could e.g. replay a
+   sealed push token into the discovery-hello pipeline.  Scenario D
+   seals sD under tag_hello and gives the attacker a malicious-opener
+   oracle that decrypts anything with the PUSH-tag key and PUBLISHES
+   the plaintext.  If cross-tag opening were possible, sD would leak.
+   (The symmetric direction, push box into hello opener, is the same
+   HKDF-info argument with the roles of the two constants swapped.)
+   EXPECT: true. *)
+query attacker(sD).
+
+(* ---- (d-2) CIPHERTEXT BINDING / NO MIX-AND-MATCH ---------------------
+   WHY: xwing_ct = (ct_X, ct_M) has two halves; a malicious relay could
+   try to splice the X25519 half of one session onto the ML-KEM half of
+   another.  The combiner takes ss_X, ss_M, ct_X and pk_X as inputs, so
+   ANY splice changes the derived key and the AEAD open must fail.  The
+   query: every successful open of an honest box happened under exactly
+   the (ct_X, ct_M, key) triple some honest sender sealed together.
+   Non-injective on purpose: replaying one unmodified box is possible
+   at this layer (dedup/replay handling lives in the envelope layer and
+   app store, not the box) — what is being ruled out is acceptance of a
+   RECOMBINED ciphertext.
+   EXPECT: true. *)
+query cx: xpk, cm: mct, k: key;
+  event(OpenedE(cx, cm, k)) ==> event(SealedE(cx, cm, k)).
+
+(* ---- Sanity: each scenario's honest run completes --------------------
+   EXPECT: all five REACHABLE, i.e. ProVerif reports
+   "not event(SanityX) is false".  A "true" here would mean the model
+   is dead and every secrecy result above is vacuous. *)
+query event(SanityA).
+query event(SanityB).
+query event(SanityC).
+query event(SanityD).
+query event(SanityE).
+
+(* =====================================================================
+   PROCESSES
+   ===================================================================== *)
+
+(* -- Scenario A: baseline ------------------------------------------- *)
+
+let SenderA(pkx: xpk, pkm: mpk) =
+  ! (
+    new e: xsk; new r: mrand; new n: nonce;
+    let ctx = xpub(e) in
+    let ctm = mencap(pkm, r) in
+    let k = hkdf(combine(mss(pkm, r), xdh(e, pkx), ctx, pkx), tag_hello) in
+    (* wire = xwing_ct (= ctx, ctm) || nonce || box *)
+    out(net, (ctx, ctm, n, aead(k, n, sA)))
+  ).
+
+let RecipientA(skx: xsk, skm: msk) =
+  ! (
+    in(net, (ctx: xpk, ctm: mct, n: nonce, c: bitstring));
+    let ssm = mdecap(skm, ctm) in
+    let k = hkdf(combine(ssm, xdh(skx, ctx), ctx, xpub(skx)), tag_hello) in
+    let (=sA) = adec(k, n, c) in
+    event SanityA
+  ).
+
+(* -- Scenario B: X25519 broken (classical key public) ---------------- *)
+
+let SenderB(pkx: xpk, pkm: mpk) =
+  ! (
+    new e: xsk; new r: mrand; new n: nonce;
+    let ctx = xpub(e) in
+    let ctm = mencap(pkm, r) in
+    let k = hkdf(combine(mss(pkm, r), xdh(e, pkx), ctx, pkx), tag_hello) in
+    out(net, (ctx, ctm, n, aead(k, n, sB)))
+  ).
+
+let RecipientB(skx: xsk, skm: msk) =
+  ! (
+    in(net, (ctx: xpk, ctm: mct, n: nonce, c: bitstring));
+    let ssm = mdecap(skm, ctm) in
+    let k = hkdf(combine(ssm, xdh(skx, ctx), ctx, xpub(skx)), tag_hello) in
+    let (=sB) = adec(k, n, c) in
+    event SanityB
+  ).
+
+(* -- Scenario C: ML-KEM broken (decapsulation key public) ------------ *)
+
+let SenderC(pkx: xpk, pkm: mpk) =
+  ! (
+    new e: xsk; new r: mrand; new n: nonce;
+    let ctx = xpub(e) in
+    let ctm = mencap(pkm, r) in
+    let k = hkdf(combine(mss(pkm, r), xdh(e, pkx), ctx, pkx), tag_hello) in
+    out(net, (ctx, ctm, n, aead(k, n, sC)))
+  ).
+
+let RecipientC(skx: xsk, skm: msk) =
+  ! (
+    in(net, (ctx: xpk, ctm: mct, n: nonce, c: bitstring));
+    let ssm = mdecap(skm, ctm) in
+    let k = hkdf(combine(ssm, xdh(skx, ctx), ctx, xpub(skx)), tag_hello) in
+    let (=sC) = adec(k, n, c) in
+    event SanityC
+  ).
+
+(* -- Scenario D: domain-tag separation ------------------------------- *)
+
+let SenderDHello(pkx: xpk, pkm: mpk) =
+  ! (
+    new e: xsk; new r: mrand; new n: nonce;
+    let ctx = xpub(e) in
+    let ctm = mencap(pkm, r) in
+    let k = hkdf(combine(mss(pkm, r), xdh(e, pkx), ctx, pkx), tag_hello) in
+    out(net, (ctx, ctm, n, aead(k, n, sD)))
+  ).
+
+(* The cross-tag oracle: a maximally-generous gift to the attacker — a
+   recipient that decapsulates anything, derives the PUSH-TOKEN key,
+   and hands the attacker whatever plaintext falls out.  With correct
+   domain separation it can never open an honest hello box (different
+   HKDF info => different key => AEAD failure), so sD stays secret. *)
+let CrossTagOpenerD(skx: xsk, skm: msk) =
+  ! (
+    in(net, (ctx: xpk, ctm: mct, n: nonce, c: bitstring));
+    let ssm = mdecap(skm, ctm) in
+    let k = hkdf(combine(ssm, xdh(skx, ctx), ctx, xpub(skx)), tag_push) in
+    let pt = adec(k, n, c) in
+    out(net, pt)
+  ).
+
+(* Correct-tag recipient, for scenario-D liveness only. *)
+let RecipientDHello(skx: xsk, skm: msk) =
+  ! (
+    in(net, (ctx: xpk, ctm: mct, n: nonce, c: bitstring));
+    let ssm = mdecap(skm, ctm) in
+    let k = hkdf(combine(ssm, xdh(skx, ctx), ctx, xpub(skx)), tag_hello) in
+    let (=sD) = adec(k, n, c) in
+    event SanityD
+  ).
+
+(* -- Scenario E: ciphertext binding ----------------------------------- *)
+
+let SenderE(pkx: xpk, pkm: mpk) =
+  ! (
+    new e: xsk; new r: mrand; new n: nonce;
+    let ctx = xpub(e) in
+    let ctm = mencap(pkm, r) in
+    let k = hkdf(combine(mss(pkm, r), xdh(e, pkx), ctx, pkx), tag_hello) in
+    event SealedE(ctx, ctm, k);
+    out(net, (ctx, ctm, n, aead(k, n, sE)))
+  ).
+
+(* OpenedE fires only when the box authentically opens to the honest
+   payload sE — i.e. when a spliced/recombined ciphertext was ACCEPTED,
+   not merely received. *)
+let RecipientE(skx: xsk, skm: msk) =
+  ! (
+    in(net, (ctx: xpk, ctm: mct, n: nonce, c: bitstring));
+    let ssm = mdecap(skm, ctm) in
+    let k = hkdf(combine(ssm, xdh(skx, ctx), ctx, xpub(skx)), tag_hello) in
+    let (=sE) = adec(k, n, c) in
+    event OpenedE(ctx, ctm, k);
+    event SanityE
+  ).
+
+(* -- Main ------------------------------------------------------------- *)
+
+process
+  (* Independent recipient key pairs per scenario, so the deliberate
+     leaks in B and C cannot bleed into the other scenarios. *)
+  new xskA: xsk; new mskA: msk;
+  new xskB: xsk; new mskB: msk;
+  new xskC: xsk; new mskC: msk;
+  new xskD: xsk; new mskD: msk;
+  new xskE: xsk; new mskE: msk;
+  (* All public keys are public. *)
+  out(net, (xpub(xskA), mpub(mskA)));
+  out(net, (xpub(xskB), mpub(mskB)));
+  out(net, (xpub(xskC), mpub(mskC)));
+  out(net, (xpub(xskD), mpub(mskD)));
+  out(net, (xpub(xskE), mpub(mskE)));
+  (* Scenario B: the classical half is BROKEN — leak the X25519 key. *)
+  out(net, xskB);
+  (* Scenario C: the post-quantum half is BROKEN — leak the ML-KEM key. *)
+  out(net, mskC);
+  (
+    SenderA(xpub(xskA), mpub(mskA)) | RecipientA(xskA, mskA)
+  | SenderB(xpub(xskB), mpub(mskB)) | RecipientB(xskB, mskB)
+  | SenderC(xpub(xskC), mpub(mskC)) | RecipientC(xskC, mskC)
+  | SenderDHello(xpub(xskD), mpub(mskD))
+      | CrossTagOpenerD(xskD, mskD)
+      | RecipientDHello(xskD, mskD)
+  | SenderE(xpub(xskE), mpub(mskE)) | RecipientE(xskE, mskE)
+  )

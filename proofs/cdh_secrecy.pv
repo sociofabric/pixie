@@ -1,0 +1,169 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (PQ §4E)
+   Model 3d: CDH v1 — HYBRID PQ SECRECY of k_session (either-half-holds)
+   =====================================================================
+
+   THE OBLIGATION (obligation 3, hybrid half)
+   ------------------------------------------
+   CDH's session key is k_session = HKDF-Expand(PRK, "session:v1" || H)
+   with PRK = HKDF-Extract(0, ss_H || ss_R || ss_E).  The barrier secret is
+   ss_H — the X-Wing shared secret of the HELLO seal, encapsulated by the
+   caller to the callee's long-term key DK_B.  X-Wing is a HYBRID KEM: its
+   shared secret combines an ML-KEM-768 secret and an X25519 secret,
+
+       ss_H = combine(ss_M, ss_X, ct_X, pk_X)     (* the X-Wing combiner *)
+
+   and its security promise is "secure if EITHER half holds."  This file
+   proves that promise for k_session: as long as at least ONE component of
+   DK_B is uncompromised, k_session stays secret — even against an ACTIVE
+   attacker that controls the OTHER two shared secrets (ss_R, ss_E).
+
+   WHY A SEPARATE FILE / A DIFFERENT KEM MODEL FROM cdh.pv
+   ------------------------------------------------------
+   cdh.pv models the KEM DH-shaped (a single component) for tractable
+   authentication/FS.  A single component cannot express "either half
+   holds."  Here we therefore use the TRUE two-component X-Wing KEM —
+   verbatim the theory of discovery_box_xwing.pv (an X25519 DH-shaped half,
+   an ML-KEM KEM-shaped half, combined by a one-way function of
+   (ss_M, ss_X, ct_X, pk_X), label folded in).  This is a SECRECY analysis
+   (no interactive MAC loop), so it terminates like discovery_box_xwing.pv.
+
+   THE SHARP TEST (ss_H is the sole barrier)
+   -----------------------------------------
+   To isolate ss_H's hybrid protection, the honest caller takes ss_R and
+   ss_E FROM THE NETWORK — i.e. the worst case where the attacker supplies
+   the other two combined secrets.  k_session then rests ENTIRELY on ss_H.
+   Four scenarios, independent DK_B keys and independent payloads:
+
+     A (base)        : no compromise                 -> secret
+     B (X25519 broken): attacker holds DK_B's xsk     -> secret (ML-KEM half)
+     C (ML-KEM broken): attacker holds DK_B's msk      -> secret (X25519 half)
+     D (BOTH broken)  : attacker holds xsk AND msk      -> LEAKS (control)
+
+   Scenario D is the deliberate expected-FALSE: it must leak, both as a
+   non-vacuity witness (the honest seal really runs) AND as the proof that
+   ss_H — not ss_R/ss_E — is what carries k_session's secrecy.  A and D
+   together are exactly the hybrid statement: secure iff ≥1 half of DK_B
+   survives.  "Run it both ways" = scenarios B and C.
+
+   WHAT THIS SYMBOLIC MODEL CANNOT SEE (be honest — see README.md)
+   --------------------------------------------------------------
+   - Computational soundness of the X-Wing combiner (that SHA3-256 of the
+     concatenation is a secure KDF combiner) — X-Wing's own computational
+     proof, as in discovery_box_xwing.pv; ct_M binding is ML-KEM's FO
+     transform (symbolically, mdecap ties ss_M to ct_M).
+   - The attacker is not quantum; a full X25519 break is modelled by
+     handing over the X25519 private key (scenario B) — strictly stronger
+     than any offline harvest.
+   ===================================================================== *)
+
+free net: channel.
+
+(* ---------- Two-component X-Wing KEM (verbatim discovery_box_xwing.pv) ---------- *)
+type xsk. type xpk. type msk. type mpk. type mrand. type mct.
+type ssT. type prkT. type keyT.
+
+fun xpub(xsk): xpk.
+fun xdh(xsk, xpk): ssT.
+equation forall a: xsk, b: xsk; xdh(a, xpub(b)) = xdh(b, xpub(a)).
+
+fun mpub(msk): mpk.
+fun mencap(mpk, mrand): mct.
+fun mss(mpk, mrand): ssT.
+reduc forall k: msk, r: mrand; mdecap(k, mencap(mpub(k), r)) = mss(mpub(k), r).
+
+fun combine(ssT, ssT, xpk, xpk): ssT.   (* X-Wing combiner, label folded in *)
+
+(* ---------- CDH key schedule (session-key branch only) ---------- *)
+fun hsh(bitstring): bitstring.
+fun extract3(ssT, ssT, ssT): prkT.       (* HKDF-Extract(0, ss_H||ss_R||ss_E) *)
+fun expandS(prkT, bitstring): keyT.      (* HKDF-Expand(PRK,"session:v1"||H) *)
+fun senc(bitstring, keyT): bitstring.
+reduc forall m: bitstring, k: keyT; sdec(senc(m, k), k) = m.
+const cdh_v1: bitstring.
+
+(* per-scenario secret payloads, sealed under k_session *)
+free sA, sB, sC, sD: bitstring [private].
+event SanityEst.
+
+(* =====================================================================
+   QUERIES
+   ===================================================================== *)
+
+(* ---- (a) BASELINE PQ SECRECY ----------------------------------------
+   WHY: with no compromise, an active attacker (even controlling ss_R and
+   ss_E) cannot recover k_session, because ss_H is sealed to DK_B and needs
+   BOTH of DK_B's halves.  EXPECT: true. *)
+query attacker(sA).
+
+(* ---- (b) X25519 BROKEN — HNDL / classical break ---------------------
+   WHY (obligation 3, "either half"): hand the attacker DK_B's X25519
+   private key (the harvest-now-decrypt-later break the hybrid exists to
+   survive).  k_session's secrecy must now rest entirely on ss_H's ML-KEM
+   half flowing through the combiner.  EXPECT: true. *)
+query attacker(sB).
+
+(* ---- (c) ML-KEM BROKEN — young-primitive hedge ----------------------
+   WHY (obligation 3, "either half", other way): hand the attacker DK_B's
+   ML-KEM decapsulation key.  k_session's secrecy must now rest entirely on
+   ss_H's X25519 half.  EXPECT: true. *)
+query attacker(sC).
+
+(* ---- (d) BOTH HALVES BROKEN — expected-FALSE control ----------------
+   WHY: with BOTH of DK_B's halves leaked the attacker computes ss_H, and
+   (holding ss_R, ss_E too) derives k_session and opens the seal.  This
+   MUST leak — it is the non-vacuity witness (the honest seal executes) and
+   the proof that ss_H, not ss_R/ss_E, is the barrier.  Together with (a)
+   this is the hybrid statement: secure IFF at least one half survives.
+   EXPECT: false (sD is recovered). *)
+query attacker(sD).
+
+(* ---- Sanity: the honest establishment runs (non-vacuity) -------------
+   EXPECT: REACHABLE ("not event(SanityEst) is false"). *)
+query event(SanityEst).
+
+(* =====================================================================
+   PROCESS
+   =====================================================================
+   Honest caller establishing ss_H to DK_B and sealing a payload under
+   k_session.  ss_R and ss_E are taken FROM THE ATTACKER (worst case), so
+   the seal's secrecy rests solely on ss_H's surviving component. *)
+let Establish(xpkB: xpk, mpkB: mpk, payload: bitstring) =
+  ! (
+    (* X-Wing encapsulation of ss_H to DK_B = (xpkB, mpkB) *)
+    new e: xsk; new r: mrand;
+    let ctX = xpub(e) in
+    let ctM = mencap(mpkB, r) in
+    let ssH = combine(mss(mpkB, r), xdh(e, xpkB), ctX, xpkB) in
+    (* worst case: the callee's two secrets are attacker-chosen *)
+    in(net, (ssR: ssT, ssE: ssT));
+    let H = hsh((cdh_v1, xpkB, mpkB, ctX, ctM)) in
+    let ks = expandS(extract3(ssH, ssR, ssE), H) in
+    out(net, (ctX, ctM, senc(payload, ks)));
+    event SanityEst
+  ).
+
+process
+  (* Independent DK_B key pairs per scenario, so the deliberate leaks in
+     B, C and D cannot bleed into the other scenarios. *)
+  new xskA: xsk; new mskA: msk;
+  new xskB: xsk; new mskB: msk;
+  new xskC: xsk; new mskC: msk;
+  new xskD: xsk; new mskD: msk;
+  out(net, (xpub(xskA), mpub(mskA)));
+  out(net, (xpub(xskB), mpub(mskB)));
+  out(net, (xpub(xskC), mpub(mskC)));
+  out(net, (xpub(xskD), mpub(mskD)));
+  (* Scenario B: X25519 half of DK_B is BROKEN. *)
+  out(net, xskB);
+  (* Scenario C: ML-KEM half of DK_B is BROKEN. *)
+  out(net, mskC);
+  (* Scenario D: BOTH halves of DK_B are BROKEN (expected-false control). *)
+  out(net, xskD); out(net, mskD);
+  (
+      Establish(xpub(xskA), mpub(mskA), sA)
+    | Establish(xpub(xskB), mpub(mskB), sB)
+    | Establish(xpub(xskC), mpub(mskC), sC)
+    | Establish(xpub(xskD), mpub(mskD), sD)
+  )

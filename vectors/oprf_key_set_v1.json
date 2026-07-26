@@ -1,0 +1,25 @@
+{
+  "_comment": "Canonical encoding + digest of the OPRF key set (KT namespace K). Rust: pixie_proto::oprf_key_set. Swift: OPRFKeySet.swift. A drift here fails an honest server closed and nobody can mint — treat as a version bump.",
+  "canonical_bytes_hex": "70697869653a6f7072662d6b65792d7365743a76310000000201010101010101010473656e64000000021111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222202020202020202020361636b00000002bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "digest_hex": "2cee739503ea4676e17ca4b4d46039ec65b9cc1977380f9cdfe3a071d0d58b11",
+  "domain_tag": "pixie:oprf-key-set:v1",
+  "entries": [
+    {
+      "commitments_hex": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ],
+      "key_id_hex": "0202020202020202",
+      "purpose": "ack"
+    },
+    {
+      "commitments_hex": [
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222222222222222222222222222"
+      ],
+      "key_id_hex": "0101010101010101",
+      "purpose": "send"
+    }
+  ],
+  "max_purpose_len": 255
+}

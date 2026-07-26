@@ -1,0 +1,8 @@
+§dtypekcall_answergcall_idP                csdpxgv=0
+o=pixie 2 1 IN IP4 0.0.0.0
+s=-
+t=0 0
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+a=setup:active
+a=mid:0
+kanswered_atg7¶Q

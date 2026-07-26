@@ -1,0 +1,107 @@
+name: proofs
+
+# The badge this produces is the point of the repository: a reader who cannot
+# read ProVerif can still see that every model checked, on a machine that is
+# not the author's, against verdicts pinned in the repo.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Toolchains drift and proofs rot quietly. A weekly run means a break shows
+  # up as a red badge rather than as a surprise during a due-diligence call.
+  schedule:
+    - cron: "0 6 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  symbolic:
+    name: ProVerif + CryptoVerif gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Versions are pinned to the ones that generated proofs/expected/*.
+      # ProVerif's RESULT formatting drifts between releases, so an unpinned
+      # upgrade fails the diff on phrasing alone and tells you nothing.
+      - name: Install opam
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y opam
+          opam init -y --disable-sandboxing --bare
+          opam switch create 4.14.1 || opam switch set 4.14.1
+
+      - name: Install ProVerif 2.05 and CryptoVerif 2.12
+        run: |
+          eval $(opam env)
+          opam install -y proverif.2.05 cryptoverif.2.12
+
+      - name: Versions
+        run: |
+          eval $(opam env)
+          proverif --version || true
+          echo "cryptoverif: $(command -v cryptoverif)"
+
+      - name: make -C proofs all
+        run: |
+          eval $(opam env)
+          make -C proofs all
+
+      # The .out files are the evidence trail for a failed run; keeping them
+      # means a red badge can be diagnosed without reproducing locally.
+      - name: Upload prover output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prover-output
+          path: proofs/out/
+          if-no-files-found: ignore
+
+  easycrypt:
+    name: EasyCrypt developments
+    runs-on: ubuntu-latest
+    # Heavier and slower than the symbolic gate, and independent of it — run it
+    # as its own job so a slow SMT solver never masks a ProVerif regression.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install opam
+        run: |
+          sudo apt-get update
+          # z3 as a system package: why3 needs the solver BINARY on PATH, which
+          # the opam bindings package does not reliably provide.
+          sudo apt-get install -y opam z3
+          opam init -y --disable-sandboxing --bare
+          opam switch create 4.14.1 || opam switch set 4.14.1
+
+      # EasyCrypt is only as good as the solvers behind it: with none
+      # configured it still exits 0 on files whose lemmas it silently cannot
+      # discharge. Alt-Ergo and Z3 are the two the developments were written
+      # against.
+      # EasyCrypt is NOT in the opam repository — it is installed by pinning the
+      # git repository. Pinned to the exact commit the developments in ec/ were
+      # checked against: tracking master would let the prover drift underneath a
+      # gate whose whole purpose is catching drift.
+      - name: Install EasyCrypt and solvers
+        run: |
+          eval $(opam env)
+          opam pin -yn add easycrypt \
+            git+https://github.com/EasyCrypt/easycrypt.git#6ea6bdca497f9a7870a425907fc671ea1bce428e
+          opam install -y --assume-depexts easycrypt alt-ergo
+          easycrypt why3config
+
+      - name: make -C proofs ec
+        run: |
+          eval $(opam env)
+          make -C proofs ec
+
+  # NOT covered here: proofs/ec-pq (the pqRHL / quantum-adversary tier). Those
+  # need the EasyPQC engine, a bespoke build on an old OCaml/Why3 toolchain that
+  # plain opam cannot produce — see proofs/ec-pq/README.md for the recipe. They
+  # are verified locally and are honestly described as manual in README.md.
+  # Do not add a job that pretends otherwise.

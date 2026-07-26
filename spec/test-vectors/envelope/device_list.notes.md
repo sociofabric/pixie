@@ -1,0 +1,1 @@
+device_list: a sender advertises its own current device set to a contact over the E2EE channel so the contact fans out 1:1 messages to every device. Each device_pubkey is a 32-byte CBOR byte string; carries no user_id_hash (the SenderCert already identifies the account).

@@ -1,0 +1,5 @@
+RESULT not attacker(sA[]) is true.
+RESULT not attacker(sB[]) is true.
+RESULT not attacker(sC[]) is true.
+RESULT not attacker(sD[]) is false.
+RESULT not event(SanityEst) is false.

@@ -1,0 +1,111 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (PQ §4E)
+   Model 3c: CDH v1 — DENIABILITY as observational (diff-)equivalence
+   =====================================================================
+
+   THE HEADLINE OBLIGATION (obligation 2)
+   --------------------------------------
+   Perfect, mutual, designated-verifier deniability: a run in which the
+   caller GENUINELY participates is observationally equivalent to one in
+   which a malicious callee holding ONLY dk_B + the public keys fabricates
+   the entire transcript.  If the two are indistinguishable then an
+   accepting transcript is NOT evidence that the caller took part — the
+   accuser could have manufactured it alone — so it proves nothing to any
+   third party, including a future quantum judge (the simulation is
+   signature-free and uses only shipped symmetric/KEM primitives, so there
+   is no term a CRQC can later verify).  Deniability = simulatability.
+
+   This is a separate file because ProVerif proves diff-equivalence on a
+   biprocess (choice[...]) in its own run — it does not mix with the
+   correspondence/secrecy queries of cdh.pv (one property-kind per run),
+   exactly as discovery_box_anonymity.pv is split from discovery_box_xwing.pv.
+
+   THE FORMALIZATION — Real(A,B) ≈ Sim(B) as a biprocess
+   -----------------------------------------------------
+   The observable is the whole transcript on the network.  A single process
+   emits it; `choice[·,·]` selects, per shared secret, HOW it is computed:
+
+     LEFT  (Real): the caller uses its long-term secret dk_A and ephemeral
+                   ek to DECAPSULATE ss_R and ss_E — genuine participation.
+     RIGHT (Sim) : the simulator is the ENCAPSULATOR of ss_R and ss_E,
+                   using only the PUBLIC DK_A / ek_A_pub and fresh
+                   randomness it chose — dk_A and ek's secret are NEVER
+                   touched.
+
+   Because the KEM's encapsulator-knowledge rule makes
+   dhk(dkA, gg(eR)) = dhk(eR, gg(dkA)) = dhk(eR, DK_A) (and likewise for
+   ss_E), the LEFT and RIGHT terms are EQUAL, so every emitted value —
+   ciphertexts, transcript hash, both HMAC tags — is byte-identical whether
+   the caller participated or the callee simulated.  ProVerif verifying the
+   biprocess equivalent is the machine-checked statement that the
+   simulation is PERFECT: there is NO term in the transcript that the
+   simulator (dk_B + public keys) cannot reproduce.  The verifier is even
+   HANDED dk_B on the network (out(net, dkB)) — the strongest designated-
+   verifier setting, where the judge is the malicious callee itself.
+
+   WHY THIS IS NOT VACUOUS (and how the gate keeps it honest)
+   ----------------------------------------------------------
+   The RIGHT branch provably never uses dk_A or ek's secret — if the
+   protocol bound any non-simulatable term (e.g. a signature under dk_A, as
+   the OLD transferable SenderCert authentication did), the RIGHT branch
+   could not produce it and ProVerif would report the equivalence FALSE.
+   The negative control in expected/README (feed the judge an extra term
+   only the real caller can make) flips this to "false", proving the check
+   has teeth.
+
+   WHAT THIS DOES NOT CLAIM (documented, see README)
+   -------------------------------------------------
+   - This is the SYMBOLIC (perfect, information-theoretic) deniability
+     statement.  The X-Wing KEM is modelled by its encapsulator-knowledge
+     interface, DH-shaped (DHKEM / X-Wing's X25519 half) — the same
+     abstraction and rationale as cdh.pv (the two-component destructor KEM
+     does not terminate for equivalence).  The computational transcript-
+     indistinguishability proof is the CryptoVerif obligation in PQ §4E.
+   - Traffic analysis (timing, sizes, IPs) is outside any symbolic model.
+
+   EXPECTED VERDICT: "Observational equivalence is true".
+   ===================================================================== *)
+
+free net: channel.
+
+(* ---------- X-Wing KEM interface (DH-shaped; see cdh.pv header) ---------- *)
+type G. type expo. type prkT. type keyT.
+fun gg(expo): G.
+fun dhk(expo, G): G.
+equation forall a: expo, b: expo; dhk(a, gg(b)) = dhk(b, gg(a)).
+fun hsh(bitstring): bitstring.
+fun extract3(G, G, G): prkT.
+fun expandCB(prkT, bitstring): keyT.
+fun expandCA(prkT, bitstring): keyT.
+fun hmac(keyT, bitstring): bitstring.
+const cdh_v1: bitstring.
+
+(* ---------- The biprocess ---------- *)
+process
+  new dkA: expo; new dkB: expo;
+  let DKA = gg(dkA) in let DKB = gg(dkB) in
+  out(net, (DKA, DKB));            (* all public keys are public *)
+  out(net, dkB);                   (* the judge/verifier holds the callee long-term secret *)
+  ! (
+    (* the attacker drives sessions by choosing the correlation_id *)
+    in(net, cid: bitstring);
+    (* fresh per-run values, identical in both worlds *)
+    new ek: expo; let ekApub = gg(ek) in
+    new eH: expo; let ctH = gg(eH) in
+    let ssH = dhk(eH, DKB) in                    (* caller/sim is encapsulator of ss_H in BOTH *)
+    new eR: expo; let ctR = gg(eR) in
+    new eE: expo; let ctE = gg(eE) in
+    (* ss_R: LEFT = real caller decapsulates with dk_A; RIGHT = simulator is
+       the encapsulator (public DK_A + its own eR). Equal by the KEM rule. *)
+    let ssR = choice[dhk(dkA, ctR), dhk(eR, DKA)] in
+    (* ss_E: LEFT = real caller decapsulates with ek; RIGHT = simulator is
+       the encapsulator (public ek_A_pub + its own eE). Equal by the KEM rule. *)
+    let ssE = choice[dhk(ek, ctE), dhk(eE, ekApub)] in
+    let H = hsh((cdh_v1, DKA, DKB, ekApub, ctH, ctR, ctE, cid)) in
+    let prk = extract3(ssH, ssR, ssE) in
+    let tauB = hmac(expandCB(prk, H), H) in      (* callee->caller confirmation *)
+    let tauA = hmac(expandCA(prk, H), H) in      (* caller->callee confirmation *)
+    (* the full accepting transcript — hello ‖ reply ‖ ack, all of it *)
+    out(net, (DKA, ekApub, ctH, cid, ctR, ctE, tauB, tauA))
+  )

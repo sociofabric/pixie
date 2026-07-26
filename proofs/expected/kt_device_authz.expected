@@ -1,0 +1,3 @@
+RESULT event(ContactAcceptsAdd(h_4,d)) ==> event(EnrolledAuthoredAdd(h_4,d)) is true.
+RESULT event(WeakAcceptsDevice(h_4,d)) ==> event(EnrolledAuthoredAddW(h_4,d)) is false.
+RESULT not event(ContactAcceptsAdd(h_4,d)) is false.

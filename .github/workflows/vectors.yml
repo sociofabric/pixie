@@ -1,0 +1,54 @@
+name: vectors
+
+# What this can and cannot check, stated plainly: the implementation that
+# produces these vectors is not published, so CI here cannot re-derive them.
+# It checks that they are well-formed and that they are the bytes that were
+# published — integrity, not correctness. Correctness is established by
+# reimplementing the spec and comparing, which is what the vectors are for.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integrity:
+    name: Vector integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checksums match
+        run: |
+          cd vectors
+          sha256sum -c CHECKSUMS.txt
+
+      - name: Every vector is well-formed JSON
+        run: |
+          fail=0
+          while IFS= read -r f; do
+            if ! python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$f"; then
+              echo "::error file=$f::not valid JSON"
+              fail=1
+            fi
+          done < <(find vectors spec/test-vectors -name '*.json' -print)
+          exit $fail
+
+      # A vector nobody can interpret is decoration. Every vector directory
+      # must carry a note saying what the bytes are and how to consume them.
+      - name: Every vector directory is documented
+        run: |
+          fail=0
+          for d in vectors spec/test-vectors; do
+            [ -d "$d" ] || continue
+            if ! ls "$d" | grep -qiE '^(README|NOTES)'; then
+              echo "::error::$d has no README"
+              fail=1
+            fi
+          done
+          exit $fail

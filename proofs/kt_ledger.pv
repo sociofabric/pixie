@@ -1,0 +1,248 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate
+   Model: Key Transparency — CROSS-DEVICE PUBLISH LEDGER (namespace I, §6)
+   SELF-AUTHORSHIP RECOGNITION (device-signed sigchain over §13)
+   (spec of record: protocol/key-transparency.md §6 "Cross-device publish
+    ledger"; §2 "Namespace I" self-monitor / clone detection)
+   =====================================================================
+
+   WHY A SEPARATE FILE (the cdh_kci.pv / kt_identity.pv sibling discipline)
+   -----------------------------------------------------------------------
+   kt_identity.pv proves the WRITE gate: only the account-key holder can
+   ADVANCE a namespace-I entry (hybrid verify-both).  This file proves the
+   orthogonal READ-BACK gate the self-monitor runs across MULTIPLE DEVICES:
+   when a device walks its own handle's history and sees a version v, when
+   may it treat v as SELF-AUTHORED (vs. a directory-inserted clone)?  One
+   more single-message correspondence, independent keys, its own run.
+
+   THE PROBLEM (the transient false-positive the ledger closes)
+   -----------------------------------------------------------
+   The account signing key is SHARED across a user's devices, and a
+   version's committed roster_digest diverges across siblings until §13
+   converges.  So the pre-ledger monitor rule — "self-authored iff in MY
+   local publish record OR equals MY current keys+roster" — false-alarmed
+   on a SIBLING's legitimate publish (a version I didn't personally write,
+   with a roster I hadn't yet converged to), and racing siblings collided
+   on the monotonic version.  A SHARED, §13-synced, per-version ledger
+   fixes both: it carries "version v was authored by one of our devices",
+   so the monitor recognizes a sibling publish instead of alarming.
+
+   WHAT MAKES THE LEDGER UNFORGEABLE (what this models)
+   ----------------------------------------------------
+   Each ledger link is signed by the AUTHORING device's Ed25519 ENVELOPE
+   key (a key already in the roster as PeerDevice.devicePubkey — no new key
+   material).  The self-monitor recognizes a log version v as self-authored
+   ONLY through a ledger entry whose device signature VERIFIES under an
+   ENROLLED device key (pinned here; in reality "enrolled" = the entry
+   arrived over the sealed §13 sibling channel, which only our own devices
+   can produce — see the PQ note below).  A malicious DIRECTORY holds the
+   KT-root STH key (so it CAN insert a fake version into a validly-signed
+   root — this is exactly the clone the self-monitor exists to catch) but
+   holds NO enrolled device signing key, so it CANNOT produce a ledger entry
+   that the monitor accepts.  Hence:
+
+       event(SelfAuthoredAccept(H, leaf)) ==> event(DeviceAuthored(H, leaf))
+
+   an accepted-as-self-authored version was authored by an honest enrolled
+   device — the directory's inserted version is NOT recognized (it falls
+   through to the clone alarm, correctly).
+
+   THE DEVICE SIGNATURE IS LOAD-BEARING (the negative control)
+   ----------------------------------------------------------
+   Scenario W is a WEAK monitor that recognizes a version on LOG-PRESENCE
+   alone (no ledger / no device-signature check) — the pre-§6 behaviour a
+   naive "trust the log" monitor would have.  It accepts a directory-
+   inserted version the owner's devices never authored (WeakSelfAccept with
+   no DeviceAuthored) — EXPECT false.  This is what gives the (lg) true
+   result its teeth (the kt.pv WeakBind / cdh_secrecy scenario-D / kt_
+   identity.pv W discipline): requiring a valid device signature is exactly
+   what turns "a version I don't recognize" from a false alarm into sound
+   clone detection.
+
+   POST-QUANTUM NOTE (stated honestly)
+   -----------------------------------
+   The ledger device signature is CLASSICAL Ed25519 (the envelope key).  Its
+   symbolic unforgeability here is the CLASSICAL hardening layer.  The PQ
+   soundness of clone detection does NOT rest on it: (1) inserting the KT
+   version itself requires the account-key HYBRID publish (kt_identity.pv —
+   needs BOTH Ed25519 AND ML-DSA secrets, PQ-safe); and (2) a ledger entry
+   only ENTERS a victim's store over the sealed §13 sibling channel, whose
+   confidentiality+authenticity is the X-Wing (ML-KEM-768 × X25519) hybrid
+   KEM — PQ-safe (discovery_box_xwing.pv).  So a quantum attacker can forge
+   the Ed25519 ledger sig in the abstract, yet still cannot (a) mint the
+   hybrid-authorized KT version, nor (b) inject a forged ledger entry into
+   the victim's sealed synced store.  This file proves the classical
+   device-authentication property; the PQ envelope is the two cited models.
+
+   WHAT THIS DELIBERATELY DOES *NOT* MODEL
+   ---------------------------------------
+   * The grace / convergence window (a version beyond our synced head is
+     HELD pending §13 delivery, not alarmed, until a bounded timeout) is a
+     LIVENESS/timing policy, not a Dolev-Yao safety property — out of scope
+     here exactly as kt.pv scopes out the epoch/append-only liveness.  What
+     matters for soundness is proved: a version the monitor ultimately
+     ACCEPTS as self-authored required an honest device signature.
+   * akd aZKS/VRF/Merkle trie soundness (akd's audited job) and the STH
+     chaining — kt.pv / kt_identity.pv territory, unchanged.
+   * The §13 sealed transport itself — discovery_box_xwing.pv territory
+     (cited above for the PQ hedge); here the enrolled device key is pinned.
+   * Symbolic, not computational: Ed25519 is a perfect message-recovering
+     signature (no forgery destructor) — the right model for a classical
+     device-authentication gate (same framing as kt_identity.pv's sigs).
+
+   SCENARIO LAYOUT (independent keys per scenario)
+   -----------------------------------------------
+     M : honest enrolled device (pinned key) authors ledger links; the
+         self-monitor recognizes a version ONLY via a verifying device
+         signature.  Carries the self-authorship proof + honest reachability.
+     W : NEGATIVE CONTROL — a monitor that recognizes on log-presence alone
+         (no device-signature check) accepts a directory-inserted version.
+         EXPECT false — proves the device signature is load-bearing.
+   ===================================================================== *)
+
+set traceDisplay = long.
+
+free net: channel.
+
+(* ---------- Types ---------- *)
+type dsk.       (* Ed25519 device ENVELOPE private key (PeerDevice author) *)
+type dpk.       (* Ed25519 device envelope public key = devicePubkey       *)
+type handle_t.  (* account_kt_handle — a random 32-byte value (§2)         *)
+
+(* ---------- Ed25519 device signatures ------------------------------------
+   message-recovering verify: dverify(sig,pk) yields the signed message iff
+   sig is a valid signature under pk — a perfect signature, no forgery
+   destructor, so unforgeable without the device secret. *)
+fun dspk(dsk): dpk.
+fun dsign(dsk, bitstring): bitstring.
+reduc forall k: dsk, m: bitstring; dverify(dsign(k, m), dspk(k)) = m.
+
+(* ---------- Ledger domain tag (§6: "pixie:kt-publish-ledger:v1") ------
+   A HARDCODED constant folded into the signed canonical bytes — NOT
+   negotiated.  Downgrade/cross-protocol splice is prevented STRUCTURALLY:
+   the honest device always signs with it and the monitor pattern-matches
+   `=kt_ledger_v1` in the recovered content, so a signature made for any
+   other message can never be recognized as a ledger link. *)
+const kt_ledger_v1: bitstring.
+
+(* A leaf value the honest owner's devices never author — the negative
+   control (W) witnesses an accepted-but-unauthored version with it, exactly
+   as kt_identity.pv's advDigest witnesses an unauthored publish. *)
+free advLeaf: bitstring.
+
+(* =====================================================================
+   EVENTS  (handle carried so the correspondence is per-handle).
+   ===================================================================== *)
+(* -- Scenario M (honest enrolled device + device-signature-checking monitor) -- *)
+event DeviceAuthored(handle_t, bitstring).      (* an honest enrolled device signed a ledger link over (H, leaf) *)
+event SelfAuthoredAccept(handle_t, bitstring).  (* the self-monitor recognized version's leaf as self-authored *)
+
+(* -- Scenario W (negative control: recognize on log-presence, no sig check) -- *)
+event DeviceAuthoredW(handle_t, bitstring).     (* honest W device's real authorships *)
+event WeakSelfAccept(handle_t, bitstring).      (* a no-signature-check monitor's recognition *)
+
+(* =====================================================================
+   QUERIES
+   ===================================================================== *)
+
+(* ---- (lg) SELF-AUTHORSHIP SOUNDNESS — the §6 claim ---------------------
+   THREAT: a malicious directory (holds the KT-root STH key, so it can place
+   a fake namespace-I version committing attacker keys into a validly-signed
+   root) tries to make the victim's self-monitor RECOGNIZE that inserted
+   version as self-authored — suppressing the clone alarm.  The directory
+   holds NO enrolled device signing key.
+   CLAIM (§6): the monitor recognizes a version as self-authored ONLY via a
+   ledger entry whose device signature verifies under an enrolled device
+   key; the attacker cannot forge one, so every recognized version was
+   authored by an honest enrolled device.
+   EXPECT: true. *)
+query h: handle_t, leaf: bitstring;
+  event(SelfAuthoredAccept(h, leaf)) ==> event(DeviceAuthored(h, leaf)).
+
+(* ---- (weak) NEGATIVE CONTROL — the device signature is LOAD-BEARING -----
+   A monitor that recognizes a version on LOG-PRESENCE alone (no device
+   signature check) accepts the directory-inserted `advLeaf` the owner's
+   devices never authored — WeakSelfAccept for a version NOT in
+   DeviceAuthoredW.  This asks the (lg) question of the WEAK monitor and it
+   MUST FAIL — proving the device-signature check in M is what turns "a
+   version I don't recognize" into sound clone detection.
+   EXPECT: false. *)
+query h: handle_t, leaf: bitstring;
+  event(WeakSelfAccept(h, leaf)) ==> event(DeviceAuthoredW(h, leaf)).
+
+(* ---- Sanity / liveness — the honest recognition is REACHABLE -----------
+   Guards against a vacuously-true (lg).  EXPECT: REACHABLE
+   (ProVerif reports "not event(..) is false"). *)
+query h: handle_t, leaf: bitstring; event(SelfAuthoredAccept(h, leaf)).
+
+(* =====================================================================
+   PROCESSES
+   ===================================================================== *)
+
+(* -- Scenario M: honest enrolled device (the LEDGER AUTHOR) --------------
+   The device signs a ledger link over (domain tag, handle, leaf) with its
+   envelope secret.  The attacker schedules the leaf content (strongest
+   framing: the app publishes whatever identity/roster state it is told),
+   so the honest author covers every leaf the DY attacker can request.  The
+   signed link is emitted in the clear for the attacker to read/replay. *)
+let DeviceM(dSecret: dsk, h: handle_t) =
+  ! (
+    in(net, leaf: bitstring);
+    let link = (kt_ledger_v1, h, leaf) in
+    event DeviceAuthored(h, leaf);
+    out(net, (dsign(dSecret, link), h, leaf))
+  ).
+
+(* -- Scenario M: honest self-monitor (the RECOGNITION gate, §6) ----------
+   Walking its own handle's history, the monitor is presented (by the DY
+   attacker = the directory) a version committing some `leaf` AND a claimed
+   ledger entry (sig).  It recognizes the version as self-authored ONLY if
+   the device signature verifies under the PINNED enrolled device key AND
+   the recovered content re-states the domain tag + this handle + the served
+   leaf (the `=`-patterns, so a signature for a different link cannot be
+   spliced onto a different served leaf).  Any failure = no recognition
+   (the version falls through to the clone alarm — not modeled here). *)
+let MonitorM(dPub: dpk, h: handle_t) =
+  ! (
+    in(net, (sig: bitstring, servedLeaf: bitstring));
+    let (=kt_ledger_v1, =h, =servedLeaf) = dverify(sig, dPub) in
+    event SelfAuthoredAccept(h, servedLeaf)
+  ).
+
+(* -- Scenario W: honest device (independent key) ------------------------- *)
+let DeviceW(dSecret: dsk, h: handle_t) =
+  ! (
+    in(net, leaf: bitstring);
+    event DeviceAuthoredW(h, leaf);
+    out(net, (dsign(dSecret, (kt_ledger_v1, h, leaf)), h, leaf))
+  ).
+
+(* -- Scenario W: WEAK monitor — recognizes on log-presence, NO sig check --
+   Models the pre-§6 "trust the log" behaviour: whatever leaf the directory
+   serves for the handle is treated as self-authored.  The attacker serves
+   `advLeaf` (a version the owner's devices never authored) and it is
+   recognized. *)
+let MonitorW(h: handle_t) =
+  ! (
+    in(net, servedLeaf: bitstring);
+    event WeakSelfAccept(h, servedLeaf)
+  ).
+
+(* =====================================================================
+   MAIN — independent keys/handles per scenario so nothing bleeds.
+   ===================================================================== *)
+process
+  (* Scenario M *)
+  new dM: dsk;
+  new hM: handle_t;
+  let dMpub = dspk(dM) in
+  out(net, dMpub);              (* the enrolled device pubkey is public / pinned *)
+  ( DeviceM(dM, hM) | MonitorM(dMpub, hM) )
+  |
+  (* Scenario W — negative control *)
+  new dW: dsk;
+  new hW: handle_t;
+  out(net, dspk(dW));
+  out(net, advLeaf);            (* the attacker learns the witness leaf *)
+  ( DeviceW(dW, hW) | MonitorW(hW) )

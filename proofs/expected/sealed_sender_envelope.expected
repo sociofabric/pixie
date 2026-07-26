@@ -1,0 +1,5 @@
+RESULT inj-event(AcceptedHdr(u_2,e,t,g,c,l,i)) ==> inj-event(SentHdr(u_2,e,t,g,c,l,i)) || event(CompromisedUser(u_2)) is true.
+RESULT event(AcceptedTo(u_2,e,t)) ==> event(SentTo(u_2,e,t)) || event(CompromisedUser(u_2)) is true.
+RESULT event(AcceptedCid(u_2,e,i)) ==> event(SentCid(u_2,e,i)) || event(CompromisedUser(u_2)) is true.
+RESULT event(AcceptedHdr(u_2,e,t,g,c,l,i)) ==> event(CertIssued(i,u_2)) is true.
+RESULT not event(SanityAccept) is false.

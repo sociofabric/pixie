@@ -1,0 +1,312 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate (PQ §4E)
+   Model 3: CDH v1 — Pixie Deniable Discovery Handshake
+   PART A — MUTUAL AUTHENTICATION, DOWNGRADE, KCI, FORWARD SECRECY
+   =====================================================================
+
+   THE CONSTRUCTION (spec of record: protocol/deniable-handshake.md)
+   ----------------------------------------------------------------
+   An interactive KEM+MAC deniable authenticated key exchange (the
+   SKEME / DGK CCS'06 family) over X-Wing, layered on the existing
+   discovery hello -> reply plus a NEW ack.  Three X-Wing shared secrets,
+   one HMAC each direction over a canonical transcript hash H:
+
+     hello (caller->callee, sealed to DK_B):  ek_A_pub, ct_H, DK_A, cid
+     reply (callee->caller, sealed to DK_A):  ct_R, ct_E, tau_B
+     ack   (caller->callee, sealed to DK_B):  cid, tau_A
+
+     ss_H = X-Wing ss of the hello seal  (encap to DK_B) -- authenticates DK_B
+     ss_R = X-Wing ss of the reply seal  (encap to DK_A) -- authenticates DK_A
+     ss_E = X-Wing ss of the ephemeral   (encap to ek_A) -- forward secrecy
+
+     H         = SHA-256("pixie:cdh:v1\x00" || DK_A || DK_B || ek_A_pub
+                         || ct_H || ct_R || ct_E || correlation_id)
+     PRK       = HKDF-Extract(0, ss_H || ss_R || ss_E)
+     k_conf_B  = HKDF-Expand(PRK, "pixie:cdh:confirm-B:v1" || H)
+     k_conf_A  = HKDF-Expand(PRK, "pixie:cdh:confirm-A:v1" || H)
+     k_session = HKDF-Expand(PRK, "pixie:cdh:session:v1"   || H)
+     tau_B     = HMAC(k_conf_B, H)     (* callee -> caller, in the reply *)
+     tau_A     = HMAC(k_conf_A, H)     (* caller -> callee, in the ack   *)
+
+   WHO KNOWS WHAT (this is the whole design)
+   -----------------------------------------
+   The ENCAPSULATOR of a KEM ciphertext learns the shared secret WITHOUT
+   the recipient's private key (it chose the randomness).  So ss_H is
+   known to the caller (encapsulator) AND the callee (dk_B); ss_R and ss_E
+   are known to the callee (encapsulator) AND the caller (dk_A / ek_A).
+   Hence BOTH endpoints can derive PRK and forge either HMAC -- which is
+   exactly why the transcript is deniable (see cdh_deniability.pv: the real
+   run is observationally equivalent to a callee-only simulation).
+   Against a THIRD PARTY (Dolev-Yao, holding none of dk_A / dk_B / ek_A)
+   neither HMAC is forgeable, because PRK needs ss_H AND ss_R AND ss_E and
+   each of those needs a private key or the honest encapsulation
+   randomness.  That gap -- insider-simulatable, outsider-unforgeable --
+   is the mutual injective agreement this file proves.
+
+   HOW X-WING IS MODELED HERE — its KEM interface, DH-shaped
+   ---------------------------------------------------------
+   We model the X-Wing KEM by its encapsulator-knowledge interface using a
+   Diffie-Hellman shared-secret function.  This is precisely DHKEM, i.e.
+   X-Wing's own X25519 half (RFC 9180 §4.1):
+
+       ciphertext  ct = gg(e)                        (* the encapsulation *)
+       secret      ss = dhk(e, P) = dhk(sk, ct)      for P = gg(sk)
+
+   The encapsulator holds (P, e) and computes dhk(e, P); the recipient
+   holds (sk, ct) and computes dhk(sk, ct); the commutativity equation
+   makes them equal — the encapsulator-knowledge rule, exactly.
+
+   WHY this shape and NOT the two-component destructor combiner of
+   discovery_box_xwing.pv (decap(sk, ctf(pk(sk),r)) = ssf(...)): under the
+   destructor KEM, ProVerif's clause saturation does NOT terminate for the
+   INTERACTIVE agreement / equivalence goals (the KEM rewrite + HMAC +
+   transcript hash explode the rule base — verified empirically, replicated
+   AND single-session; this is the same wall that pushed the Signal PQXDH /
+   Apple PQ3 analyses to CryptoVerif/Tamarin).  Under the DH-shaped
+   constructor+equation — ProVerif's optimized associativity path — the
+   SAME obligations terminate in well under a second with the intended
+   verdicts.  The abstraction is FAITHFUL for authentication and forward
+   secrecy: both rest only on the KEM's encapsulator-knowledge and
+   one-secret-per-run binding, which DH captures exactly.  The single
+   property DH cannot express — X-Wing's HYBRID "secure if EITHER the
+   X25519 or the ML-KEM half holds" — is a SECRECY property proved over the
+   true two-component KEM in cdh_secrecy.pv (and, for a single sealed box,
+   in discovery_box_xwing.pv).  The symbolic attacker is not quantum; PQ /
+   HNDL hardness is X-Wing's computational property, not re-derived here.
+
+   WHAT ELSE THIS SYMBOLIC MODEL CANNOT SEE (be honest — see README.md)
+   -------------------------------------------------------------------
+   - Computational soundness of HKDF/HMAC as PRF/MAC; HMAC is a perfect
+     MAC (a constructor with no forgery destructor), HKDF-Expand is
+     independent PRFs per domain tag (distinct function symbols).  The
+     computational layer is the CryptoVerif/Tamarin obligation in the PQ
+     plan §4E; this gate is the symbolic (Dolev-Yao) half.
+   - Deniability (obligation 2) is an observational EQUIVALENCE, proved in
+     the companion biprocess cdh_deniability.pv (ProVerif proves one
+     property-kind per run).  This file carries the correspondence
+     (authentication, downgrade, KCI) and the forward-secrecy secrecy
+     query.  Hybrid-half PQ secrecy is cdh_secrecy.pv.
+
+   SCENARIO LAYOUT (independent keys per scenario, so leaks can't bleed)
+   --------------------------------------------------------------------
+     AUTH: honest caller + callee, no compromise -> mutual injective
+           agreement (a,b) + downgrade (dg1,dg2) + liveness.
+     FS  : own keys (fkA,fkB), leaked in PHASE 1 (after the run).  The
+           session secret sealed in phase 0 stays hidden (fs) because it
+           rests on the erased ephemeral ss_E, not the long-term keys.
+   KCI (obligation 5) lives in cdh_kci.pv: composing the Bob-key-leak
+   scenario with the AUTH+FS scenarios in ONE process explodes ProVerif's
+   saturation (10k+ rules, non-terminating), while each scenario proves
+   fast on its own — so KCI is a sibling model, not a sibling scenario.
+   ===================================================================== *)
+
+(* The public network: an active Dolev-Yao adversary reads, drops,
+   reorders, rewrites and injects every message. *)
+free net: channel.
+
+(* ---------- Types ---------- *)
+type G.      (* X-Wing KEM public value / ciphertext (DHKEM group element) *)
+type expo.   (* KEM private scalar / encapsulation randomness *)
+type prkT.   (* HKDF-Extract output *)
+type keyT.   (* HKDF-Expand output (a MAC key or the session key) *)
+
+(* ---------- X-Wing KEM interface (DH-shaped; see header) ---------- *)
+fun gg(expo): G.
+fun dhk(expo, G): G.
+equation forall a: expo, b: expo; dhk(a, gg(b)) = dhk(b, gg(a)).
+
+(* ---------- Transcript hash + key schedule ----------
+   hsh: SHA-256 over the canonical preimage (one-way constructor).
+   extract3: HKDF-Extract over ss_H||ss_R||ss_E.
+   expand*: HKDF-Expand with the three domain-separated info strings
+   (the constant "confirm-B:v1" / "confirm-A:v1" / "session:v1" is folded
+   into each function symbol; H is passed as the argument).
+   hmac: HMAC — a PERFECT MAC (constructor, no forgery destructor, so a
+   tag is unforgeable without its key). *)
+fun hsh(bitstring): bitstring.
+fun extract3(G, G, G): prkT.
+fun expandCB(prkT, bitstring): keyT.   (* k_conf_B  *)
+fun expandCA(prkT, bitstring): keyT.   (* k_conf_A  *)
+fun expandS(prkT, bitstring): keyT.    (* k_session *)
+fun hmac(keyT, bitstring): bitstring.
+
+(* symmetric encryption — used only to witness k_session confidentiality *)
+fun senc(bitstring, keyT): bitstring.
+reduc forall m: bitstring, k: keyT; sdec(senc(m, k), k) = m.
+
+(* ---------- Version / domain tag ----------
+   "pixie:cdh:v1\x00" is a HARDCODED constant folded into the
+   transcript preimage — it is NOT negotiated on the wire (nothing reads a
+   version field from an incoming message; both honest parties use it
+   unconditionally).  Downgrade is prevented STRUCTURALLY, exactly as the
+   DiscoveryBox has no classical mode. *)
+const cdh_v1: bitstring.
+
+(* the phase-0 session secret whose forward secrecy we test *)
+free fsSecret: bitstring [private].
+
+(* ---------- Events ----------
+   Peer identity is the FIRST argument so open-registration attackers who
+   participate under their OWN keys are excluded from the honest queries
+   (cf. the envelope model's CompromisedUser disjunct). *)
+event CallerRan(G, bitstring, bitstring).    (* caller produced tau_A as DK_A  (id,v,H) *)
+event CalleeRan(G, bitstring, bitstring).    (* callee produced tau_B as DK_B  (id,v,H) *)
+event CallerAccept(G, bitstring, bitstring). (* caller verified tau_B -> authed callee DK_B *)
+event CalleeAccept(G, bitstring, bitstring). (* callee verified tau_A -> authed caller DK_A *)
+event HonestCaller(G).                       (* DK_A is an honest long-term identity *)
+event HonestCallee(G).                       (* DK_B is an honest long-term identity *)
+(* liveness *)
+event FSDone.
+
+(* =====================================================================
+   QUERIES
+   ===================================================================== *)
+
+(* ---- (a) CALLER AUTHENTICATES CALLEE — injective agreement ----------
+   WHY (obligation 1): the caller commits the contact binding only after
+   verifying tau_B.  tau_B is unforgeable to a third party without ss_H
+   (=> dk_B or the caller's own hello randomness), so a verifying tau_B
+   means the HONEST callee that owns DK_B actually ran the reply on the
+   SAME transcript H (same keys, ciphertexts, correlation_id).  INJECTIVE:
+   each caller completion maps to a DISTINCT callee run — the callee's
+   fresh reply randomness makes every H unique and the caller's ek is
+   fresh per session, so replays cannot manufacture a second match.
+   EXPECT: true. *)
+query dkb: G, v: bitstring, h: bitstring;
+  inj-event(CallerAccept(dkb, v, h)) && event(HonestCallee(dkb))
+    ==> inj-event(CalleeRan(dkb, v, h)).
+
+(* ---- (b) CALLEE AUTHENTICATES CALLER — injective agreement ----------
+   WHY (obligation 1): the callee promotes the PROVISIONAL binding to
+   committed only at the ack.  Verifying tau_A means the HONEST caller
+   that owns DK_A ran on the same H (only dk_A yields ss_R, hence k_conf_A,
+   hence tau_A; the callee-as-encapsulator route is the callee itself,
+   which does not forge to itself).  INJECTIVE via the same freshness.
+   EXPECT: true. *)
+query dka: G, v: bitstring, h: bitstring;
+  inj-event(CalleeAccept(dka, v, h)) && event(HonestCaller(dka))
+    ==> inj-event(CallerRan(dka, v, h)).
+
+(* ---- (dg1,dg2) VERSION / DOWNGRADE AGREEMENT ------------------------
+   WHY (obligation 4): "pixie:cdh:v1" is bound into H and H is under
+   both HMACs, so neither endpoint can be driven to complete on any other
+   version.  Because the tag is a hardcoded constant, downgrade is
+   structural; these queries pin that every completion is on v1 (and (a),
+   (b) additionally carry the SAME v across the two endpoints, i.e. mutual
+   version agreement).  A negotiated version field, or dropping the tag
+   from H, would break these lines.
+   EXPECT: true. *)
+query dkb: G, v: bitstring, h: bitstring;
+  event(CallerAccept(dkb, v, h)) ==> v = cdh_v1.
+query dka: G, v: bitstring, h: bitstring;
+  event(CalleeAccept(dka, v, h)) ==> v = cdh_v1.
+
+(* ---- (fs) FORWARD SECRECY + secrecy of k_session --------------------
+   WHY (obligation 3, FS half): fsSecret is sealed under k_session in
+   phase 0; the attacker is handed BOTH long-term secrets in PHASE 1 (the
+   post-run compromise), yet must not recover it.  Secrecy rests on the
+   ephemeral ss_E, which the ciphertexts do not reveal once ek is erased,
+   so a future long-term-key compromise does not decrypt past sessions.
+   The negative control (dropping ss_E from the schedule) makes this query
+   FALSE — see README — so the "true" here is not vacuous.
+   EXPECT: true (fsSecret stays secret even against the phase-1 attacker). *)
+query attacker(fsSecret).
+
+(* ---- Sanity / liveness ----------------------------------------------
+   The honest runs are reachable, so the proofs above are not vacuous.
+   EXPECT: all REACHABLE (ProVerif "not event(..) is false"). *)
+query dkb: G, v: bitstring, h: bitstring; event(CallerAccept(dkb, v, h)).
+query dka: G, v: bitstring, h: bitstring; event(CalleeAccept(dka, v, h)).
+query event(FSDone).
+
+(* =====================================================================
+   PROCESSES
+   ===================================================================== *)
+
+(* -- AUTH: honest caller ----------------------------------------------
+   Attacker supplies correlation_id (drives scheduling); the caller's ek,
+   hello randomness and dk_A are its own. *)
+let Caller(dkA: expo, DKB: G) =
+  ! (
+    new ek: expo; let ekApub = gg(ek) in           (* fresh ephemeral ek_A *)
+    in(net, cid: bitstring);
+    new eH: expo; let ctH = gg(eH) in
+    let ssH = dhk(eH, DKB) in                       (* caller ENCAPSULATES ss_H *)
+    let DKA = gg(dkA) in
+    out(net, (DKA, ekApub, ctH, cid));              (* hello *)
+    in(net, (ctR: G, ctE: G, tauB: bitstring));     (* reply *)
+    let ssR = dhk(dkA, ctR) in                      (* dk_A yields ss_R *)
+    let ssE = dhk(ek, ctE) in                       (* ek   yields ss_E *)
+    let H = hsh((cdh_v1, DKA, DKB, ekApub, ctH, ctR, ctE, cid)) in
+    let prk = extract3(ssH, ssR, ssE) in
+    if tauB = hmac(expandCB(prk, H), H) then        (* fail-closed at tau_B *)
+      event CallerAccept(DKB, cdh_v1, H);           (* authenticated callee *)
+      let tauA = hmac(expandCA(prk, H), H) in
+      event CallerRan(DKA, cdh_v1, H);              (* produced tau_A *)
+      out(net, (cid, tauA))                         (* ack; ek erased (unused hereafter) *)
+  ).
+
+(* -- AUTH: honest callee ---------------------------------------------- *)
+let Callee(dkB: expo) =
+  ! (
+    in(net, (DKA: G, ekApub: G, ctH: G, cid: bitstring));   (* hello *)
+    let ssH = dhk(dkB, ctH) in                      (* dk_B yields ss_H *)
+    new eE: expo; let ctE = gg(eE) in let ssE = dhk(eE, ekApub) in  (* encap ss_E *)
+    new eR: expo; let ctR = gg(eR) in let ssR = dhk(eR, DKA) in     (* encap ss_R *)
+    let DKB = gg(dkB) in
+    let H = hsh((cdh_v1, DKA, DKB, ekApub, ctH, ctR, ctE, cid)) in
+    let prk = extract3(ssH, ssR, ssE) in
+    let tauB = hmac(expandCB(prk, H), H) in
+    event CalleeRan(DKB, cdh_v1, H);                (* produced tau_B *)
+    out(net, (ctR, ctE, tauB));                     (* reply; binding PROVISIONAL *)
+    in(net, (cid2: bitstring, tauA: bitstring));    (* ack *)
+    if tauA = hmac(expandCA(prk, H), H) then        (* fail-closed at tau_A *)
+      event CalleeAccept(DKA, cdh_v1, H)            (* authenticated caller; COMMIT *)
+  ).
+
+(* -- FORWARD SECRECY: one honest run, keys leaked in phase 1 ----------
+   The caller seals fsSecret under k_session only after verifying tau_B
+   (so the ephemeral ct_E it used is the authenticated one). -- *)
+let FSCaller(dkA: expo, DKB: expo) =
+  new ek: expo; let ekApub = gg(ek) in
+  in(net, cid: bitstring);
+  new eH: expo; let ctH = gg(eH) in let ssH = dhk(eH, gg(DKB)) in
+  let DKAp = gg(dkA) in
+  out(net, (DKAp, ekApub, ctH, cid));
+  in(net, (ctR: G, ctE: G, tauB: bitstring));
+  let ssR = dhk(dkA, ctR) in
+  let ssE = dhk(ek, ctE) in
+  let H = hsh((cdh_v1, DKAp, gg(DKB), ekApub, ctH, ctR, ctE, cid)) in
+  let prk = extract3(ssH, ssR, ssE) in
+  if tauB = hmac(expandCB(prk, H), H) then
+    event FSDone;
+    out(net, senc(fsSecret, expandS(prk, H))).
+
+let FSCallee(dkB: expo, DKA: expo) =
+  in(net, (DKAin: G, ekApub: G, ctH: G, cid: bitstring));
+  let ssH = dhk(dkB, ctH) in
+  new eE: expo; let ctE = gg(eE) in let ssE = dhk(eE, ekApub) in
+  new eR: expo; let ctR = gg(eR) in let ssR = dhk(eR, gg(DKA)) in
+  let H = hsh((cdh_v1, gg(DKA), gg(dkB), ekApub, ctH, ctR, ctE, cid)) in
+  let prk = extract3(ssH, ssR, ssE) in
+  let tauB = hmac(expandCB(prk, H), H) in
+  out(net, (ctR, ctE, tauB)).
+
+(* -- Main -------------------------------------------------------------- *)
+process
+  (* AUTH scenario keys — never leaked. *)
+  new dkA: expo; new dkB: expo;
+  out(net, (gg(dkA), gg(dkB)));
+  event HonestCaller(gg(dkA));
+  event HonestCallee(gg(dkB));
+  (* FS scenario keys — leaked in PHASE 1. *)
+  new fkA: expo; new fkB: expo;
+  out(net, (gg(fkA), gg(fkB)));
+  (
+      Caller(dkA, gg(dkB))
+    | Callee(dkB)
+    | FSCaller(fkA, fkB)
+    | FSCallee(fkB, fkA)
+    | ( phase 1; out(net, fkA); out(net, fkB) )   (* post-run long-term compromise *)
+  )

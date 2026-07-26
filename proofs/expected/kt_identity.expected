@@ -1,0 +1,7 @@
+RESULT event(AcceptedM(h_8,ek,mk,d)) ==> event(OwnerPublishedM(h_8,ek,mk,d)) is true.
+RESULT event(AcceptedRml(h_8,ek,mk,d)) ==> event(EdSignedRml(h_8,ek,mk,d)) is true.
+RESULT event(AcceptedRed(h_8,ek,mk,d)) ==> event(MlSignedRed(h_8,ek,mk,d)) is true.
+RESULT event(WeakAccept(h_8,ek,mk,d)) ==> event(OwnerPublishedW(h_8,ek,mk,d)) is false.
+RESULT not event(AcceptedM(h_8,ek,mk,d)) is false.
+RESULT not event(AcceptedRml(h_8,ek,mk,d)) is false.
+RESULT not event(AcceptedRed(h_8,ek,mk,d)) is false.

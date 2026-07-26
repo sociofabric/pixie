@@ -1,0 +1,2 @@
+RESULT inj-event(CalleeAcceptK(dka,v,h)) && event(HonestCallerK(dka)) ==> inj-event(CallerRanK(dka,v,h)) is true.
+RESULT not event(CalleeAcceptK(dka,v,h)) is false.

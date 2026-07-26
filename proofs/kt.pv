@@ -1,0 +1,410 @@
+(* SPDX-License-Identifier: Apache-2.0 *)
+(* =====================================================================
+   Pixie formal-analysis gate
+   Model: Key Transparency v1 — RESOLVE-GATE + STH SIGNATURE BINDING
+   (spec of record: protocol/key-transparency.md §5 "Client: verify,
+   when, fail-closed" and §6 "Composition")
+   =====================================================================
+
+   WHAT THIS MODELS (and, crucially, what it deliberately does NOT)
+   ---------------------------------------------------------------
+   KT v1 closes CDH's named residual — DIRECTORY SUBSTITUTION.  CDH proves
+   the peer controls the directory-resolved discovery key; it never asks
+   *where that key came from*.  If identity-svc serves an attacker's
+   `discovery_xwing_pubkey` for `phone_id(Bob)`, CDH "succeeds" against the
+   MITM (who genuinely controls its own key).  KT is the complementary
+   defense: Alice binds a contact's discovery key ONLY after checking a
+   valid inclusion proof against a Signed-Tree-Head (STH) whose hybrid
+   signature verifies under the PINNED KT-root key (§5, resolve order §6:
+   directory -> KT LookupProof gate (fail closed) -> CDH -> pin).
+
+   This file reasons at the PROTOCOL/agreement level (per formal/README):
+   it does NOT model the Merkle prefix trie / aZKS internals — collision
+   resistance of the trie, the VRF, and membership-proof soundness are
+   akd's audited computational job (§1, §7; NCC-audited 2023).  We model
+   the KT lookup as an ABSTRACT AUTHENTICATED DIRECTORY:
+
+     * an STH commits a root:            sth = hybrid-sign(kt_root_sk,(epoch,root))
+     * an inclusion proof binds a pair:  pf  = mkincl(tree, label, value)
+                                         where root = commitRoot(tree)
+     * the client's checks:              (a) BOTH halves of the STH verify
+                                             under the pinned root pubkey,
+                                         (b) the inclusion proof verifies
+                                             against THAT signed root.
+
+   The abstraction's soundness (stated honestly): `checkincl` accepts a
+   proof ONLY if it was produced from the SAME tree that produced the
+   root (`commitRoot`/`mkincl` are free constructors — injective, no
+   symbolic collisions).  That IS the aZKS membership-soundness property,
+   imported as an assumption; ProVerif then proves the PROTOCOL wrapped
+   around it is sound.  Building a tree is PUBLIC data (anyone can make a
+   fake directory and self-consistent proofs for it — the constructors
+   are attacker-usable); the *only* barrier is the STH signature, which
+   decides which root is authoritative.  That division — "trie soundness
+   is akd's proof; the resolve-gate/agreement is ours" — is the same
+   split as libsignal (body) vs. the envelope model (our binding).
+
+   SCOPE REDUCTION, stated honestly
+   --------------------------------
+   * We do NOT model WHO is authorized to publish a binding.  The attacker
+     schedules what the honest directory commits (strongest Dolev-Yao
+     framing: it drives the publish).  Ingest authorization — that only
+     the real phone owner can insert a binding — is a SEPARATE property
+     (identity-svc's PhoneOwnershipCert gate, §4) proved elsewhere, plus
+     the client SELF-MONITOR of its own `phone_id` history (§5), which is
+     what makes a *maliciously-but-validly-signed* insertion victim-
+     detectable.  This model proves the narrower, load-bearing gate: the
+     client binds a key ONLY if it is in a legitimately-signed root.  It
+     does not (and is not meant to) prove the log's *contents* are honest.
+   * We do NOT model the append-only / consistency (`AppendOnlyProof`)
+     STH-chaining check (§5 "on each new STH") or gossip/non-equivocation
+     — those gate fork/rewrite across epochs, a different obligation; here
+     each accepted STH is checked against the pinned key in isolation.
+   * One binding per epoch/root (a real epoch batches many).  Immaterial:
+     each `Included` fact <-> one genuine membership; the gate reasons per
+     (label,value,root) triple.
+   * Symbolic, not computational (as the whole gate): Ed25519 and
+     ML-DSA-65 are perfect signatures (message-recovering verify, no
+     forgery destructor); the PQ/HNDL story is authenticity here (§7:
+     "VRF unforgeability + STH signatures are authenticity, not HNDL"),
+     so the classical symbolic attacker is the right threat for forgery.
+
+   THE HYBRID STH (§3, §4E: dual-signed, verify-both, fail-closed)
+   --------------------------------------------------------------
+   The STH is signed BOTH by the Ed25519 half AND the ML-DSA-65 half of
+   the reserved KT-log root key (pinned in the app like the phone-verify
+   key).  The client accepts ONLY if BOTH verify and recover the SAME
+   (version,epoch,root).  This mirrors the cdh dual-signature obligation.
+   We model it with TWO independent sign/verify function pairs and prove:
+   (i) an accepted STH implies the honest hybrid signer ran (no forgery by
+   an attacker holding neither root secret); and (ii) the verify-both is
+   LOAD-BEARING — even with ONE half's secret leaked (algorithm/key
+   compromise hedge) forgery still fails, while a WEAK client that checks
+   only one half is bypassable (the expected-FALSE negative control).
+
+   SCENARIO LAYOUT (independent keys per scenario, so leaks can't bleed —
+   the discovery_box_xwing.pv / cdh_secrecy.pv discipline)
+   ----------------------------------------------------------------------
+     M    : PINNED honest root key, NEITHER half compromised.  Carries the
+            resolve-gate soundness, fail-closed, STH-forgery and version
+            queries + the honest-run reachability.
+     R_ml : independent key, ML-DSA-65 secret LEAKED (PQ half broken).
+            Verify-both still rejects forgeries — the surviving Ed25519
+            half gates.  EXPECT true.
+     R_ed : independent key, Ed25519 secret LEAKED (classical half broken).
+            The surviving ML-DSA half gates.  EXPECT true.
+     W    : NEGATIVE CONTROL — a client that checks only ONE half, with
+            that half's secret leaked, binds an attacker key that was
+            never committed.  EXPECT false — this is what proves the
+            verify-both requirement is not vacuous.
+   ===================================================================== *)
+
+(* The public network: an active Dolev-Yao adversary reads, drops,
+   reorders, rewrites and injects every message (it plays the poisoned
+   directory / MITM relay serving any lookup response it likes). *)
+free net: channel.
+
+(* ---------- Types ---------- *)
+type edsk.    (* Ed25519 private key (KT-root, classical half)  *)
+type edpk.    (* Ed25519 public key                             *)
+type mlsk.    (* ML-DSA-65 private key (KT-root, PQ half)        *)
+type mlpk.    (* ML-DSA-65 public key                           *)
+type label_t. (* label input = phone_id (‖ version), §2 nsp D    *)
+type key_t.   (* value = discovery_xwing_pubkey (§2 nsp D)       *)
+type root_t.  (* the aZKS/Merkle root committed by an STH         *)
+
+(* ---------- Ed25519 signatures (classical STH half) ----------
+   message-recovering verify: edverify(sig,pk) yields the signed message
+   iff sig is a valid signature under pk (a perfect signature — no forgery
+   destructor, so unforgeable without the secret). *)
+fun edspk(edsk): edpk.
+fun edsign(edsk, bitstring): bitstring.
+reduc forall k: edsk, m: bitstring; edverify(edsign(k, m), edspk(k)) = m.
+
+(* ---------- ML-DSA-65 signatures (PQ STH half) ----------
+   A SEPARATE function pair: an Ed25519 signature can never parse as an
+   ML-DSA one (distinct symbols), so the two halves are independent — a
+   forged/stripped single-half STH cannot borrow the other half. *)
+fun mlspk(mlsk): mlpk.
+fun mlsign(mlsk, bitstring): bitstring.
+reduc forall k: mlsk, m: bitstring; mlverify(mlsign(k, m), mlspk(k)) = m.
+
+(* ---------- Abstract authenticated directory (NOT a Merkle computation) --
+   A tree is PUBLIC data (`bitstring` seed): anyone can build one and make
+   self-consistent membership proofs for it — hence public constructors.
+   `commitRoot` and `mkincl` are FREE (injective, collision-free in the
+   symbolic model): that injectivity IS the imported aZKS membership-
+   soundness assumption (akd's audited job).  `checkincl` accepts a proof
+   ONLY when the proof and the root come from the SAME tree AND name the
+   SAME (label,value) — so a proof cannot be spliced onto a different root
+   or retargeted to a different pair, and a proof for the honest root can
+   be produced ONLY by whoever holds that tree's (private, fresh) seed. *)
+fun commitRoot(bitstring): root_t.
+fun mkincl(bitstring, label_t, key_t): bitstring.
+reduc forall tree: bitstring, l: label_t, v: key_t;
+  checkincl(mkincl(tree, l, v), commitRoot(tree), l, v) = true.
+
+(* ---------- Version / domain tag (§2/§3: "pixie:kt:v1") ----------
+   A HARDCODED constant folded into the STH's signed preimage — it is NOT
+   negotiated on the wire.  Downgrade is prevented STRUCTURALLY (both
+   honest parties use it unconditionally, exactly as the DiscoveryBox has
+   no classical mode and cdh's tag is baked into H). *)
+const kt_v1: bitstring.
+
+(* the attacker's OWN discovery key — a public value the honest directory
+   never committed; used by the negative-control (W) to witness a bad bind *)
+free advKey: key_t.
+
+(* =====================================================================
+   EVENTS  (peer/context identity carried so scenarios stay isolated)
+   ===================================================================== *)
+(* -- Scenario M (pinned honest root key, no compromise) -- *)
+event IncludedM(root_t, label_t, key_t).   (* honest dir committed (label,value) into root *)
+event RootSignedM(bitstring, bitstring, root_t). (* honest hybrid-signer signed (v,epoch,root) *)
+event AcceptedSTHM(bitstring, bitstring, root_t). (* client verified BOTH halves *)
+event BindM(bitstring, label_t, key_t).    (* client bound value to label (carries version v) *)
+event CheckedInclM(label_t, key_t, root_t).(* inclusion proof passed vs the signed root *)
+
+(* -- Scenario R_ml (ML-DSA secret leaked) -- *)
+event EdSignedRml(bitstring, root_t).          (* honest Ed25519 (surviving) half signed *)
+event AcceptedSTHRml(bitstring, bitstring, root_t).
+
+(* -- Scenario R_ed (Ed25519 secret leaked) -- *)
+event MlSignedRed(bitstring, root_t).          (* honest ML-DSA (surviving) half signed *)
+event AcceptedSTHRed(bitstring, bitstring, root_t).
+
+(* -- Scenario W (negative control: single-half gate + that half leaked) -- *)
+event IncludedW(root_t, label_t, key_t).   (* honest W directory's real bindings *)
+event WeakBind(label_t, key_t).            (* a one-half-checking client's bind *)
+
+(* =====================================================================
+   QUERIES  — each mapped to the threat it gates
+   ===================================================================== *)
+
+(* ---- (rg) RESOLVE-GATE SOUNDNESS — directory substitution defense ----
+   THREAT: a poisoned directory / MITM relay (the Dolev-Yao attacker CAN
+   serve any lookup response) tries to make an honest client bind a key
+   that was never included under a legitimately-signed root.
+   CLAIM (§5, §6, obligation 1): every key an honest client binds was in a
+   root that the honest KT-root key signed — i.e. Bind(p,k) implies there
+   EXIST an epoch/root such that the honest signer signed (v,epoch,root)
+   AND the honest directory committed (p,k) into that root.  A substituted
+   key (attacker's own, or spliced) has no such (RootSigned & Included)
+   witness, so it can never be bound.
+   EXPECT: true. *)
+query v: bitstring, p: label_t, k: key_t, ep: bitstring, rt: root_t;
+  event(BindM(v, p, k)) ==>
+    (event(RootSignedM(v, ep, rt)) && event(IncludedM(rt, p, k))).
+
+(* ---- (fc) FAIL-CLOSED / NO-BIND-WITHOUT-PROOF — gate bypass defense ---
+   THREAT: any way to reach a Bind without a genuine inclusion — a missing
+   / malformed proof, a served-key != committed-key, a stripped STH.
+   CLAIM (§5 "Fail closed"): there is NO trace where Bind(p,k) occurs
+   without the honest directory having actually committed (p,k) into some
+   root.  (Logically implied by (rg); stated separately so the gate names
+   the "cannot be bypassed" property — the sealed_sender model states its
+   tamper queries the same way.)
+   EXPECT: true. *)
+query v: bitstring, p: label_t, k: key_t, rt: root_t;
+  event(BindM(v, p, k)) ==> event(IncludedM(rt, p, k)).
+
+(* ---- (sth) STH SIGNATURE BINDING (hybrid, verify-both) — forgery -----
+   THREAT: STH forgery — an attacker holding NEITHER root secret fabricates
+   an STH the client accepts.
+   CLAIM (§3, §4E, obligation 2): an accepted STH implies the honest hybrid
+   signer produced it over the SAME (v,epoch,root).  Because acceptance
+   needs BOTH a valid Ed25519 half AND a valid ML-DSA half recovering the
+   SAME triple, and neither root secret ever leaks in M, no forged or
+   mix-and-match (ed-of-STH1 ‖ ml-of-STH2) STH is accepted.
+   EXPECT: true. *)
+query v: bitstring, ep: bitstring, rt: root_t;
+  event(AcceptedSTHM(v, ep, rt)) ==> event(RootSignedM(v, ep, rt)).
+
+(* ---- (dv1) VERSION / DOWNGRADE AGREEMENT on the bind (§2/§3) ----------
+   THREAT: downgrade to a non-v1 STH/label domain.
+   CLAIM (obligation 4): "pixie:kt:v1" is bound into the signed STH, so
+   every key an honest client binds was under a v1 STH.  Structural (the
+   tag is a hardcoded constant), exactly like cdh's v1 tag.
+   EXPECT: true. *)
+query v: bitstring, p: label_t, k: key_t;
+  event(BindM(v, p, k)) ==> v = kt_v1.
+
+(* ---- (dv2) VERSION / DOWNGRADE AGREEMENT on the accepted STH ----------
+   Same threat, at the STH acceptance point: every accepted STH is v1.
+   EXPECT: true. *)
+query v: bitstring, ep: bitstring, rt: root_t;
+  event(AcceptedSTHM(v, ep, rt)) ==> v = kt_v1.
+
+(* ---- (rml) HYBRID ROBUSTNESS — ML-DSA half compromised ---------------
+   THREAT: the young PQ primitive (or its root secret) breaks; the attacker
+   can forge the ML-DSA half at will.
+   CLAIM (§4E hybrid, mirrors cdh_secrecy "secure if EITHER half holds"):
+   a verify-both client STILL accepts only STHs whose Ed25519 (surviving)
+   half was honestly signed — leaking the PQ half does NOT enable an
+   accepted-STH forgery.
+   EXPECT: true. *)
+query v: bitstring, ep: bitstring, rt: root_t;
+  event(AcceptedSTHRml(v, ep, rt)) ==> event(EdSignedRml(ep, rt)).
+
+(* ---- (red) HYBRID ROBUSTNESS — Ed25519 half compromised --------------
+   Symmetric hedge (classical break / stolen Ed25519 root secret): the
+   surviving ML-DSA half gates.  Together (rml)+(red) are the hybrid
+   statement — you need BOTH secrets to forge an accepted STH.
+   EXPECT: true. *)
+query v: bitstring, ep: bitstring, rt: root_t;
+  event(AcceptedSTHRed(v, ep, rt)) ==> event(MlSignedRed(ep, rt)).
+
+(* ---- (weak) NEGATIVE CONTROL — verify-both is LOAD-BEARING ------------
+   A client that checks only ONE half, with that half's secret leaked, is
+   bypassable: the attacker forges the single STH half over its OWN fake
+   tree and binds `advKey`, a key the honest directory never committed.
+   This query asks the (rg)/(fc) question of the WEAK gate and it MUST
+   FAIL — proving the dual-check in M is what saves us (the cdh_secrecy
+   scenario-D discipline: a deliberate expected-FALSE that gives the true
+   results their teeth).
+   EXPECT: false. *)
+query p: label_t, k: key_t, rt: root_t;
+  event(WeakBind(p, k)) ==> event(IncludedW(rt, p, k)).
+
+(* ---- Sanity / liveness — the honest runs are REACHABLE ---------------
+   Guards against vacuously-true proofs.  EXPECT: all REACHABLE
+   (ProVerif reports "not event(..) is false"). *)
+query v: bitstring, p: label_t, k: key_t; event(BindM(v, p, k)).
+query v: bitstring, ep: bitstring, rt: root_t; event(AcceptedSTHM(v, ep, rt)).
+query v: bitstring, ep: bitstring, rt: root_t; event(AcceptedSTHRml(v, ep, rt)).
+query v: bitstring, ep: bitstring, rt: root_t; event(AcceptedSTHRed(v, ep, rt)).
+
+(* =====================================================================
+   PROCESSES
+   ===================================================================== *)
+
+(* -- Scenario M: honest KT directory + hybrid STH signer ---------------
+   The attacker schedules the publish (chooses label, value, epoch) — the
+   strongest framing.  The tree `seed` is fresh & PRIVATE (never emitted):
+   only this server can produce membership proofs against its root.  It
+   emits the ground-truth events and publishes (STH halves, label, value,
+   proof) in the clear for the attacker to read/rewrite/replay. *)
+let KTServerM(rEd: edsk, rMl: mlsk) =
+  ! (
+    in(net, (lbl: label_t, val: key_t, epoch: bitstring));
+    new seed: bitstring;                            (* private aZKS tree state *)
+    let root = commitRoot(seed) in
+    event IncludedM(root, lbl, val);                (* (label,value) is genuinely in `root` *)
+    let pf = mkincl(seed, lbl, val) in
+    let sth = (kt_v1, epoch, root) in
+    event RootSignedM(kt_v1, epoch, root);          (* honest hybrid-sign of this STH *)
+    out(net, (edsign(rEd, sth), mlsign(rMl, sth), lbl, val, pf))
+  ).
+
+(* -- Scenario M: honest resolving client (the RESOLVE GATE, §5) ---------
+   Fail-closed: BOTH STH halves must verify under the PINNED root pubkeys
+   and recover the SAME (version,epoch,root); the version must be v1; and
+   the inclusion proof must verify against THAT signed root.  Only then is
+   the discovery key bound (then CDH -> pin, §6).  Any failure = no Bind. *)
+let ClientM(pinEd: edpk, pinMl: mlpk) =
+  ! (
+    in(net, (edsig: bitstring, mlsig: bitstring, lbl: label_t, val: key_t, pf: bitstring));
+    (* (a) verify-both: recover (v,epoch,root) from the Ed25519 half ... *)
+    let (ver: bitstring, epv: bitstring, rtv: root_t) = edverify(edsig, pinEd) in
+    (* ... and require the ML-DSA half to recover the SAME triple *)
+    let (=ver, =epv, =rtv) = mlverify(mlsig, pinMl) in
+    event AcceptedSTHM(ver, epv, rtv);              (* STH accepted (both halves) *)
+    if ver = kt_v1 then                             (* downgrade gate: reject non-v1 *)
+    (* (b) inclusion proof must bind (lbl,val) to the SIGNED root rtv *)
+    if checkincl(pf, rtv, lbl, val) = true then
+      event CheckedInclM(lbl, val, rtv);
+      event BindM(ver, lbl, val)                    (* COMMIT the discovery-key binding *)
+  ).
+
+(* -- Scenario R_ml: ML-DSA half leaked; verify-both still gates ---------
+   Honest signer publishes genuine hybrid STHs; the attacker also holds
+   rMl (leaked below) so it can forge the ML-DSA half.  The client does
+   full verify-both under the pinned keys.  Acceptance still needs the
+   honest Ed25519 (surviving) half -> EdSignedRml. *)
+let KTServerRml(rEd: edsk, rMl: mlsk) =
+  ! (
+    in(net, (epoch: bitstring));
+    new seed: bitstring; let root = commitRoot(seed) in
+    let sth = (kt_v1, epoch, root) in
+    event EdSignedRml(epoch, root);                 (* honest surviving-half signature *)
+    out(net, (edsign(rEd, sth), mlsign(rMl, sth)))
+  ).
+let ClientRml(pinEd: edpk, pinMl: mlpk) =
+  ! (
+    in(net, (edsig: bitstring, mlsig: bitstring));
+    let (ver: bitstring, epv: bitstring, rtv: root_t) = edverify(edsig, pinEd) in
+    let (=ver, =epv, =rtv) = mlverify(mlsig, pinMl) in
+    if ver = kt_v1 then
+      event AcceptedSTHRml(ver, epv, rtv)
+  ).
+
+(* -- Scenario R_ed: Ed25519 half leaked; verify-both still gates -------- *)
+let KTServerRed(rEd: edsk, rMl: mlsk) =
+  ! (
+    in(net, (epoch: bitstring));
+    new seed: bitstring; let root = commitRoot(seed) in
+    let sth = (kt_v1, epoch, root) in
+    event MlSignedRed(epoch, root);                 (* honest surviving-half signature *)
+    out(net, (edsign(rEd, sth), mlsign(rMl, sth)))
+  ).
+let ClientRed(pinEd: edpk, pinMl: mlpk) =
+  ! (
+    in(net, (edsig: bitstring, mlsig: bitstring));
+    let (ver: bitstring, epv: bitstring, rtv: root_t) = edverify(edsig, pinEd) in
+    let (=ver, =epv, =rtv) = mlverify(mlsig, pinMl) in
+    if ver = kt_v1 then
+      event AcceptedSTHRed(ver, epv, rtv)
+  ).
+
+(* -- Scenario W: NEGATIVE CONTROL — single-half gate + that half leaked --
+   An honest W directory publishes real bindings (IncludedW).  The WEAK
+   client checks ONLY the Ed25519 half (skips the ML-DSA half) before the
+   inclusion check.  With the Ed25519 secret leaked, the attacker signs its
+   OWN fake tree's root and a matching proof for (someLabel, advKey), and
+   the weak client binds it — WeakBind for a pair NOT in IncludedW.  This
+   makes the (weak) query FALSE, proving verify-both is load-bearing. *)
+let KTServerW(rEd: edsk, rMl: mlsk) =
+  ! (
+    in(net, (lbl: label_t, val: key_t, epoch: bitstring));
+    new seed: bitstring; let root = commitRoot(seed) in
+    event IncludedW(root, lbl, val);
+    let pf = mkincl(seed, lbl, val) in
+    let sth = (kt_v1, epoch, root) in
+    out(net, (edsign(rEd, sth), mlsign(rMl, sth), lbl, val, pf))
+  ).
+let WeakClient(pinEd: edpk) =
+  ! (
+    in(net, (edsig: bitstring, lbl: label_t, val: key_t, pf: bitstring));
+    let (ver: bitstring, epv: bitstring, rtv: root_t) = edverify(edsig, pinEd) in
+    if ver = kt_v1 then
+    if checkincl(pf, rtv, lbl, val) = true then     (* ML-DSA half NEVER checked — the bug *)
+      event WeakBind(lbl, val)
+  ).
+
+(* -- Main -------------------------------------------------------------- *)
+process
+  (* Scenario M — PINNED honest KT-root key; NEITHER half ever leaked. *)
+  new mEd: edsk; new mMl: mlsk;
+  out(net, (edspk(mEd), mlspk(mMl)));               (* pinned pubkeys are public *)
+
+  (* Scenario R_ml — independent key; ML-DSA-65 secret LEAKED. *)
+  new bEd: edsk; new bMl: mlsk;
+  out(net, (edspk(bEd), mlspk(bMl)));
+  out(net, bMl);                                    (* PQ half compromised *)
+
+  (* Scenario R_ed — independent key; Ed25519 secret LEAKED. *)
+  new cEd: edsk; new cMl: mlsk;
+  out(net, (edspk(cEd), mlspk(cMl)));
+  out(net, cEd);                                    (* classical half compromised *)
+
+  (* Scenario W — independent key; Ed25519 secret LEAKED (single-half gate). *)
+  new wEd: edsk; new wMl: mlsk;
+  out(net, (edspk(wEd), mlspk(wMl)));
+  out(net, wEd);                                    (* the half the weak client checks *)
+
+  (
+      KTServerM(mEd, mMl)     | ClientM(edspk(mEd), mlspk(mMl))
+    | KTServerRml(bEd, bMl)   | ClientRml(edspk(bEd), mlspk(bMl))
+    | KTServerRed(cEd, cMl)   | ClientRed(edspk(cEd), mlspk(cMl))
+    | KTServerW(wEd, wMl)     | WeakClient(edspk(wEd))
+  )
