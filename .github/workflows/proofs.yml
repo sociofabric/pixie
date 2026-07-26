@@ -124,10 +124,22 @@ jobs:
           opam install easycrypt alt-ergo
           easycrypt why3config
 
-      - name: Solvers why3 actually found
+      # Ask EASYCRYPT what it will use, not why3. `easycrypt why3config` writes
+      # to EasyCrypt's own config (~/.config/easycrypt/why3.conf); plain
+      # `why3 config list-provers` reads why3's default file and reports nothing,
+      # which looks exactly like "no solver" and is not.
+      #
+      # Assert rather than print. A missing solver is the quiet failure in this
+      # tier — without one, every `smt` call fails and the gate goes red, so this
+      # is really a guard against a future config change making the run vacuous.
+      - name: Provers EasyCrypt will use
         run: |
           eval $(opam env)
-          why3 config list-provers || true
+          easycrypt config | tee /tmp/ecconfig
+          grep -qE '^known provers: *[^ ]' /tmp/ecconfig || {
+            echo "::error::EasyCrypt reports no configured prover — the gate would be vacuous"
+            exit 1
+          }
 
       - name: make -C proofs ec
         run: |
