@@ -1,8 +1,20 @@
 name: proofs
 
 # The badge this produces is the point of the repository: a reader who cannot
-# read ProVerif can still see that every model checked, on a machine that is
-# not the author's, against verdicts pinned in the repo.
+# read ProVerif can still see that every model checked, on a machine that is not
+# the author's, against verdicts pinned in the repo.
+#
+# Both jobs install an OCaml prover toolchain, and every failure so far has been
+# a missing SYSTEM library rather than a failing proof. Two rules learned the
+# hard way, applied to both jobs:
+#
+#   1. apt-install the known C libraries explicitly. `--assume-depexts` does the
+#      opposite of what its name suggests under CI — it tells opam to ASSUME the
+#      system packages are present and skip the check, so a genuinely missing
+#      libmpfr surfaces as a compile error three minutes later.
+#   2. set OPAMCONFIRMLEVEL=unsafe-yes so opam may install anything else it
+#      needs without prompting. Non-interactively, opam's depext question
+#      defaults to "no", which reads as exit code 10 with no explanation.
 
 on:
   push:
@@ -18,31 +30,38 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  OPAMCONFIRMLEVEL: unsafe-yes
+  OPAMYES: "1"
+
 jobs:
   symbolic:
     name: ProVerif + CryptoVerif gate
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      # Versions are pinned to the ones that generated proofs/expected/*.
-      # ProVerif's RESULT formatting drifts between releases, so an unpinned
-      # upgrade fails the diff on phrasing alone and tells you nothing.
-      - name: Install opam
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          # proverif's opam package hard-depends on lablgtk (the GUI), whose
-          # system dependency is libgtk2.0-dev. Without it opam stops to ask
-          # whether it may run apt itself, and a non-interactive runner answers
-          # no — which is exit 10, not a proof failure.
-          sudo apt-get install -y opam libgtk2.0-dev
-          opam init -y --disable-sandboxing --bare
+          # libgtk2.0-dev: proverif's opam package hard-depends on lablgtk.
+          # libgmp-dev:    zarith, used across the OCaml prover stack.
+          sudo apt-get install -y opam pkg-config libgtk2.0-dev libgmp-dev
+
+      - name: Set up opam
+        run: |
+          opam init --disable-sandboxing --bare
           opam switch create 4.14.1 || opam switch set 4.14.1
 
+      # Versions are pinned to the ones that generated proofs/expected/*.
+      # ProVerif's RESULT formatting drifts between releases, so an unpinned
+      # upgrade fails the verdict diff on phrasing alone and tells you nothing
+      # about security.
       - name: Install ProVerif 2.05 and CryptoVerif 2.12
         run: |
           eval $(opam env)
-          opam install -y --assume-depexts proverif.2.05 cryptoverif.2.12
+          opam install proverif.2.05 cryptoverif.2.12
 
       - name: Versions
         run: |
@@ -68,36 +87,47 @@ jobs:
   easycrypt:
     name: EasyCrypt developments
     runs-on: ubuntu-latest
-    # Heavier and slower than the symbolic gate, and independent of it — run it
-    # as its own job so a slow SMT solver never masks a ProVerif regression.
-    timeout-minutes: 60
+    # Heavier and slower than the symbolic gate, and independent of it — a
+    # separate job so a slow SMT solver never masks a ProVerif regression.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install opam
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          # z3 as a system package: why3 needs the solver BINARY on PATH, which
-          # the opam bindings package does not reliably provide.
-          sudo apt-get install -y opam z3
-          opam init -y --disable-sandboxing --bare
+          # libmpfr-dev + libgmp-dev: conf-mpfr / zarith, pulled in by why3 and
+          #   alt-ergo. The missing mpfr.h was this job's third failure.
+          # libpcre2-dev:              required by easycrypt itself.
+          # z3:                        why3 needs the solver BINARY on PATH; the
+          #   opam bindings do not reliably provide one, and a missing solver is
+          #   the quiet failure here — EasyCrypt can exit 0 on lemmas it cannot
+          #   actually discharge.
+          sudo apt-get install -y opam pkg-config \
+            libgmp-dev libmpfr-dev libpcre2-dev z3
+
+      - name: Set up opam
+        run: |
+          opam init --disable-sandboxing --bare
           opam switch create 4.14.1 || opam switch set 4.14.1
 
-      # EasyCrypt is only as good as the solvers behind it: with none
-      # configured it still exits 0 on files whose lemmas it silently cannot
-      # discharge. Alt-Ergo and Z3 are the two the developments were written
-      # against.
       # EasyCrypt is NOT in the opam repository — it is installed by pinning the
       # git repository. Pinned to the exact commit the developments in ec/ were
       # checked against: tracking master would let the prover drift underneath a
-      # gate whose whole purpose is catching drift.
+      # gate whose entire purpose is catching drift, for the same reason ProVerif
+      # is pinned to 2.05.
       - name: Install EasyCrypt and solvers
         run: |
           eval $(opam env)
-          opam pin -yn add easycrypt \
+          opam pin -n add easycrypt \
             git+https://github.com/EasyCrypt/easycrypt.git#6ea6bdca497f9a7870a425907fc671ea1bce428e
-          opam install -y --assume-depexts easycrypt alt-ergo
+          opam install easycrypt alt-ergo
           easycrypt why3config
+
+      - name: Solvers why3 actually found
+        run: |
+          eval $(opam env)
+          why3 config list-provers || true
 
       - name: make -C proofs ec
         run: |
@@ -105,7 +135,7 @@ jobs:
           make -C proofs ec
 
   # NOT covered here: proofs/ec-pq (the pqRHL / quantum-adversary tier). Those
-  # need the EasyPQC engine, a bespoke build on an old OCaml/Why3 toolchain that
-  # plain opam cannot produce — see proofs/ec-pq/README.md for the recipe. They
-  # are verified locally and are honestly described as manual in README.md.
-  # Do not add a job that pretends otherwise.
+  # need the EasyPQC engine, a bespoke build of a non-mainline EasyCrypt branch
+  # on an old OCaml/Why3 toolchain that CI cannot reproduce — see
+  # proofs/ec-pq/README.md for the recipe. They are verified locally and run
+  # manually, and README.md says so. Do not add a job that pretends otherwise.
