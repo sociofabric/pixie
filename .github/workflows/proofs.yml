@@ -31,14 +31,18 @@ jobs:
       - name: Install opam
         run: |
           sudo apt-get update
-          sudo apt-get install -y opam
+          # proverif's opam package hard-depends on lablgtk (the GUI), whose
+          # system dependency is libgtk2.0-dev. Without it opam stops to ask
+          # whether it may run apt itself, and a non-interactive runner answers
+          # no — which is exit 10, not a proof failure.
+          sudo apt-get install -y opam libgtk2.0-dev
           opam init -y --disable-sandboxing --bare
           opam switch create 4.14.1 || opam switch set 4.14.1
 
       - name: Install ProVerif 2.05 and CryptoVerif 2.12
         run: |
           eval $(opam env)
-          opam install -y proverif.2.05 cryptoverif.2.12
+          opam install -y --assume-depexts proverif.2.05 cryptoverif.2.12
 
       - name: Versions
         run: |
