@@ -1,4 +1,4 @@
-# ec-pq/ — machine-checked QUANTUM (pqRHL) proofs (PQFull W4.1 / P6b)
+# Quantum-adversary proofs (pqRHL)
 
 These developments re-prove the load-bearing reduction hops of the CDH corpus against a
 **`quantum module type` (QPT) adversary**, using the **EasyPQC** pqRHL dialect (Barbosa, Barthe,
@@ -9,7 +9,7 @@ the machine checks the quantum reduction directly.
 
 The corpus's reductions decompose into a bounded set of distinct **hop shapes** (the aggregate files
 just compose hop bounds — telescoping / triangle inequalities that are adversary-independent real
-arithmetic and lift trivially). We mechanize each distinct hop shape under the quantum engine, so
+arithmetic and lift trivially). Each distinct hop shape is mechanized under the quantum engine, so
 every adversary-facing reduction has its quantum step machine-checked, not paper-argued:
 
 | File | Hop shape mechanized (mainline reductions it covers) |
@@ -94,7 +94,7 @@ gate, no expected-verdict diffing needed), against a QPT adversary.
 
 `slot_fs_qpt.ec` is the **one-hop demonstration** that the corpus's reduction shape mechanizes under
 QPT semantics — it closes clean. The full mechanized lift of every reduction (forward-porting the
-~13 core + ~5 frontier files onto the pqRHL engine) is the remaining W4.1 work; per QPT-lifting.md,
+~13 core + ~5 frontier files onto the pqRHL engine) is the remaining work; per QPT-lifting.md,
 each such reduction is already established (paper argument) to be in the liftable class, and this
 file confirms the class membership is machine-checkable, not just asserted. The mainline
 `make -C formal ec` (37 files, classical semantics) remains the primary gate.

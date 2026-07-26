@@ -1,9 +1,9 @@
-# EasyCrypt computational track — CDH handshake
+# EasyCrypt computational proofs
 
 Game-based, machine-checked computational proofs of the deniable discovery
-handshake (CDH v1, `protocol/deniable-handshake.md`). This is the **deep**
-computational proof track chosen 2026-07-12 (see `formal/computational-proof-plan.md`);
-it complements — and does not replace — the fast CryptoVerif gate `formal/cdh.cv`
+handshake (CDH v1, `../../spec/deniable-handshake.md`). This is the **deep**
+computational proof track chosen 2026-07-12 (see `../computational-proof-plan.md`);
+it complements — and does not replace — the fast CryptoVerif gate `../cdh.cv`
 (session-key secrecy + injective mutual auth) and the ProVerif symbolic models.
 
 **Why EasyCrypt and not just CryptoVerif:** the four target properties (secrecy,
@@ -43,7 +43,7 @@ what `easycrypt` closes; each file's header states its own scope and frontier.
 | `hkdf_decomp.ec` | **HKDF decomposition** | The positional KDF-PRF advantage (surviving secret uniform ⇒ session key ~ random) `≤ dual-PRF(Extract) + PRF(Expand)` — HKDF's two HMAC halves, no monolithic KDF (`fs_decomp`); `fs_decomp_canonical` restates it with BOTH halves in their **canonical multi-query** form (Extract dual-PRF + Expand PRF) | ✅ |
 | `cdh_fs_hkdf.ec` | **FS via HKDF, all 3 slots** | Instantiates `hkdf_decomp` for ss_E/ss_H/ss_R; each slot's session-key FS `≤ dual-PRF(Extract) + PRF(Expand)`, bridged to the real `k_sess` by HKDF's definition | ✅ |
 | `xwing_hybrid.ec` | **X-Wing classical/PQ split** | The SHA3 combiner as a dual-PRF, cloned per half: `xwing_classical` (X25519 slot) / `xwing_pq` (ML-KEM slot) — the combined secret is pseudorandom if EITHER component is (PQXDH Thm 2/Thm 3 shape); component IND-CCA inherited from the X-Wing paper | ✅ |
-| `kem_stdlib_bridge.ec` | **Peer-trust bridge** | Our operator KEM instantiates the EC-stdlib `KeyEncapsulationMechanisms.Scheme`; `kemscheme_correct` (stdlib Correctness) + `cca_ror_is_stdlib` (our CCA_ROR advantage = stdlib `IND_CCA_P` advantage) — the abstract game we reduce to IS the recognized stdlib game | ✅ |
+| `kem_stdlib_bridge.ec` | **Peer-trust bridge** | The operator KEM instantiates the EC-stdlib `KeyEncapsulationMechanisms.Scheme`; `kemscheme_correct` (stdlib Correctness) + `cca_ror_is_stdlib` (the CCA_ROR advantage = stdlib `IND_CCA_P` advantage) — the abstract game we reduce to IS the recognized stdlib game | ✅ |
 | `cdh_eck.ec` | eCK model | Freshness predicate `fresh = !(getH ∧ getR ∧ getE)`; `fresh ⇒ surviving secret` | ✅ |
 | `cdh_eck_full.ec` | **eCK — all cases** | `eck_secure_E/H/R`: each surviving-secret case bounded by IND-CCA + PRF; freshness ⇒ one applies | ✅ |
 | `cdh_eck_multi.ec` | Multi-session — step | Hybrid step: one session's key replaced ≤ single-session `forward_secrecy` | ✅ |
@@ -56,7 +56,7 @@ what `easycrypt` closes; each file's header states its own scope and frontier.
 | `cdh_auth.ec` | Authentication — soundness | A verifying tag is *uniquely* the honest tag (MAC determinism), pinning the peer's transcript | ✅ |
 | `cdh_auth_inj.ec` | **Injective agreement** | Transcript CR + `correlation_id` freshness ⇒ distinct sessions, distinct tags; caller-accept ⇒ unique callee-run; unforgeability = SUF-CMA | ✅ |
 | `cdh_auth_bind.ec` | **Re-encapsulation resistance (2nd-order, optional)** | `reenc_reduces_to_binding`: a re-encapsulation collision ⇒ MAL-BIND-K-CT win. **Defense-in-depth, NOT required** — transcript CR (cdh_auth_inj) already closes this path; binding is a belt-and-suspenders backstop so it doesn't rest on SHA-256 CR alone | ✅ |
-| `cdh_cv_link.ec` | **CV ↔ EC linkage** | `cv_secrecy_in_ec`: cdh.cv's conservative (ss_E-dropped, ROM) secrecy IS the EC ss_R-surviving case with ss_E revealed — EC subsumes + strengthens it. Full map: `formal/CV-EC-correspondence.md` | ✅ |
+| `cdh_cv_link.ec` | **CV ↔ EC linkage** | `cv_secrecy_in_ec`: cdh.cv's conservative (ss_E-dropped, ROM) secrecy IS the EC ss_R-surviving case with ss_E revealed — EC subsumes + strengthens it. Full map: `../CV-EC-correspondence.md` | ✅ |
 
 **Status — all four properties, single- and multi-session** (no admits anywhere):
 
@@ -77,12 +77,12 @@ what `easycrypt` closes; each file's header states its own scope and frontier.
   correspondence, unforgeability reduced to SUF-CMA (`cdh_auth_inj.ec`); re-encapsulation closed
   **twice** — by transcript CR and, independently, by X-Wing MAL-BIND-K-CT (`cdh_auth_bind.ec`).
 - **Post-quantum** — the X-Wing classical/PQ either-half split is mechanized (`xwing_hybrid.ec`).
-- **Peer trust** — our KEM's IND-CCA game is certified equal to the EC-stdlib IND-CCA game
+- **Peer trust** — the KEM's IND-CCA game is certified equal to the EC-stdlib IND-CCA game
   (`kem_stdlib_bridge.ec`).
 - **Secrecy** rides the FS reduction (the no-corruption case); it subsumes cdh.cv's computational
-  secrecy (`cdh_cv_link.ec`, `formal/CV-EC-correspondence.md`).
+  secrecy (`cdh_cv_link.ec`, `../CV-EC-correspondence.md`).
 
-Primitive assumptions (each standard or published-and-true for our primitives): X-Wing **IND-CCA**
+Primitive assumptions (each standard, or published and established for these primitives): X-Wing **IND-CCA**
 + **MAL-BIND-K-CT**, HMAC **SUF-CMA**, HKDF-**Extract dual-PRF** + HKDF-**Expand PRF** (the two HMAC
 halves HKDF is built from — the monolithic "HKDF PRF" is now a *derived* result, `hkdf_decomp.ec`),
 SHA-256 transcript collision-resistance.
@@ -106,7 +106,7 @@ reduced to KEM IND-CCA + KDF-PRF; PCS/healing is a ratchet property, out of scop
 
 ```sh
 make -C formal ec          # typecheck every ec/*.ec; fails on any open goal
-easycrypt formal/ec/kdf_prf.ec   # a single file
+easycrypt ec/kdf_prf.ec   # a single file
 ```
 
 `easycrypt` exits non-zero on any unclosed goal, so the exit-code check in the

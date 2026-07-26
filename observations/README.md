@@ -1,14 +1,14 @@
-# What the relay actually saw
+# Relay observation
 
-A recording of one conversation as the relay experienced it. Produced by
-the recorder in relay-svc, which serialises the envelope struct the
-admission pipeline holds and nothing else, then rendered here beside what
-the two people were actually doing.
+A record of what the relay received during one conversation, alongside
+what the two participants were doing. The record is produced by a
+recorder in the relay that serialises the envelope structure the
+admission pipeline holds, and nothing else.
 
-The left column is the truth. The right column is everything the server
-got. Read them against each other.
+The left column is what happened. The right column is what the server
+received.
 
-## The conversation, and the record of it
+## The session
 
 | # | what happened | what the relay recorded |
 |---|---|---|
@@ -20,7 +20,7 @@ got. Read them against each other.
 | 6 | Alice → Bob: call offer (SDP offer) | `to`=inbox&nbsp;of&nbsp;Bob<br>`wake_class`=**Voip**<br>3686&nbsp;sealed&nbsp;bytes |
 | 7 | Bob → Alice: post twelve photos from the hike | `to`=inbox&nbsp;of&nbsp;Alice<br>`wake_class`=**Silent**<br>3728&nbsp;sealed&nbsp;bytes |
 
-## Every field the relay held
+## Recorded fields
 
 Not a summary — the complete struct. There is no other copy of the
 envelope on the server side, and no field below was elided.
@@ -49,7 +49,7 @@ envelope on the server side, and no field below was elided.
 }
 ```
 
-## What is missing from that
+## Fields the record does not contain
 
 - **No sender.** There is no `from` field, and none was removed for this
   page — the wire format has not carried one since v2. Rows 1 and 3 above
@@ -59,7 +59,7 @@ envelope on the server side, and no field below was elided.
 - **No conversation.** Nothing links row 2 to row 4, though they are two
   halves of the same exchange.
 
-## What the relay does learn, stated plainly
+## What the relay does learn
 
 - **A routing address** (`to`) and therefore a delivery pattern over time.
 - **A coarse wake class.** This capture contains 2× `Ack`, 2× `Alert`, 2× `Silent`, 1× `Voip`. That is the whole
@@ -85,7 +85,7 @@ about real traffic. That is a limit of the recording, not a property of
 the system — in production the relay does see arrival times, and that
 channel stays open.
 
-## What this is not
+## Limits
 
 This is a recording we produced, so it proves what our relay code does
 with a message — not that the binary serving you is that code. Only
